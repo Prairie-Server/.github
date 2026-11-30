@@ -2,7 +2,7 @@
   "pre": [],
   "protect": [
     "Silo Media,? L\\.?L\\.?C\\.?",
-    "x-silo-[a-z][a-z0-9-]*"
+    "x-silo-(?:class|service-backed|retry-safety|demo-restricted|worker-protocols|conditional|guarded|raw-protocol|raw-reason|wildcard-param|widget-add|plugin-content|permission|other|extension-bag|deprecation|create-only|original)(?![a-z0-9-])"
   ],
   "content": [
     [

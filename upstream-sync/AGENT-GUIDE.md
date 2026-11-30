@@ -163,5 +163,8 @@ Rules files also carry `regen_cmds`, the shell commands the automation runs on a
 to rebuild generated files. Keep them in step with the repo's Makefile.
 
 `protect_tokens` holds Silo names Prairie deliberately kept: DB columns, persisted keys,
-`x-silo-*` OpenAPI extensions, local identifiers the fork never renamed. A token in this list
-stays `silo` in new upstream code too, so new code still references the same symbol.
+the `x-silo-*` OpenAPI extensions Prairie kept, local identifiers the fork never renamed. A token in this list
+stays `silo` in new upstream code too, so new code still references the same symbol. The
+`x-silo-*` extensions are listed by name in `protect`; any other `x-silo-*` name (HTTP headers
+such as `x-silo-user-id`, new extensions) is rebranded like the rest, because Prairie code reads
+`X-Prairie-*` headers. Add a new extension to that list only if Prairie must keep its Silo name.
