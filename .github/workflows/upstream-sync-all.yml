@@ -99,6 +99,9 @@ jobs:
       - name: Sync
         working-directory: fork
         env:
+          # setup-go pins GOTOOLCHAIN=local; regen tools installed @latest (buf) can need a newer Go
+          # than the fork's go.mod, and a failed regen leaves rebranded *.pb.go descriptors corrupt.
+          GOTOOLCHAIN: auto
           MODE: ${{ (github.event.schedule == '47 */3 * * *' || inputs.prs-only) && 'prs' || 'sync' }}
         run: |
           set -euo pipefail
