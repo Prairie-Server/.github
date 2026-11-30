@@ -43,7 +43,7 @@ Refs (run git inside the worktree):
    - If both sides added the same field, function or constant, keep **one**.
 3. **Never resolve a whole file to one side** without confirming the other side's hunks are cosmetic.
 4. Keep Prairie names. Silo names that are deliberately kept are in the repo's rules file under
-   `protect`/`protect_tokens` (DB columns, persisted keys, `x-silo-*`, Silo Media LLC attribution,
+   `protect`/`protect_tokens` (DB columns, persisted keys, the listed `x-silo-*` extensions, Silo Media LLC attribution,
    real dependency URLs such as `Silo-Server/AetherEngine`).
 5. Generated files (lockfiles, go.sum, `*.pb.go`, OpenAPI/route inventories, `schema.ts`) were
    taken from upstream. Don't hand-merge them; they get regenerated.
