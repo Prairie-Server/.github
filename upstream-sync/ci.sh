@@ -58,6 +58,9 @@ tend_pr() {   # <pr>
   python3 "$SYNC_PY" render audit "$tmp/audit.json" > "$tmp/audit.md"
   if [ ${#failed[@]} -gt 0 ]; then
     { echo; echo "**Regeneration commands that failed** (see the workflow log):"; printf -- '- `%s`\n' "${failed[@]}"; } >> "$tmp/audit.md"
+    # Generated files taken from upstream are rebranded, not rebuilt; they're unusable until regen works.
+    printf '::error::%s: regeneration failed: %s\n' "$repo" "${failed[*]}"
+    rc=1
   fi
   [ $changed = 1 ] && printf '\nRegenerated files were pushed to this branch (%s).\n' "$(git rev-parse --short HEAD)" >> "$tmp/audit.md"
   upsert_audit_comment "$repo" "$pr" "$tmp/audit.md"
