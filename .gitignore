@@ -1,2 +1,3 @@
 node_modules/
 .kilo/kilo.jsonc
+__pycache__/
