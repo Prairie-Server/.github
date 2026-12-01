@@ -397,3 +397,125 @@ class PrairieDependents(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TsPrivateDecls(unittest.TestCase):
+    def test_module_private_ts_declarations_are_not_dangling(self):
+        ours, cat = tree({"web/a.ts": "export interface ServerReading { x: number }\n"})
+        res = {"web/b.ts": ("100644", "web/b.ts")}
+        cat.files["web/b.ts"] = "interface ServerReading { x: number }\nexport function f(r: ServerReading) { return r.x }\n"
+        self.assertEqual({}, ps.dangling_symbols(cat, ours, {}, res, never))
+
+
+class GitRepo(unittest.TestCase):
+    """A throwaway repo as the current directory (prairie_sync runs git in the cwd)."""
+
+    def setUp(self):
+        old = os.getcwd()
+        self.addCleanup(os.chdir, old)
+        os.chdir(tempfile.mkdtemp())
+        for args in (["init", "-q"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"],
+                     ["config", "core.autocrlf", "false"]):
+            ps.git(*args)
+
+    def write(self, files):
+        for p, data in files.items():
+            if data is None:
+                os.remove(p)
+                continue
+            os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+            with open(p, "w", newline="\n") as f:
+                f.write(data)
+
+    def commit(self, files, msg="c"):
+        self.write(files)
+        ps.git("add", "-A")
+        ps.git("commit", "-q", "-m", msg)
+        return ps.rev("HEAD")
+
+
+class Rules:
+    renames = {}
+    keep_tests = ["*_test.go"]
+
+
+OLD_BUDGET = "".join(f"func old{i}() int {{ return {i} }}\n" for i in range(40))
+
+
+class SplitRenames(GitRepo):
+    def split(self):
+        base = self.commit({"budget.go": OLD_BUDGET})
+        os.rename("budget.go", "decode_budget.go")
+        ours = self.commit({"decode_budget.go": OLD_BUDGET + "func extra() {}\n",
+                            "budget.go": "package x\nfunc NewBudget() {}\n"})
+        return base, ours
+
+    def test_split_rename_is_detected(self):
+        base, ours = self.split()
+        self.assertEqual({"budget.go": "decode_budget.go"}, ps.split_renames(Rules(), base, ours))
+
+    def test_plain_rename_is_left_to_git(self):
+        base = self.commit({"budget.go": OLD_BUDGET})
+        os.rename("budget.go", "decode_budget.go")
+        ours = self.commit({})
+        self.assertEqual({}, ps.split_renames(Rules(), base, ours))
+
+    def test_rules_renames_only_apply_to_paths_that_moved(self):
+        base, ours = self.split()
+        r = Rules()
+        r.renames = {"x.go": "y.go"}
+        self.assertEqual({"budget.go": "decode_budget.go"}, ps.split_renames(r, base, ours))
+
+    def test_move_paths_moves_and_skips_taken_paths(self):
+        base = self.commit({"budget.go": OLD_BUDGET, "taken.go": "x\n", "keep.go": "y\n"})
+        moved = ps.tree_map(ps.move_paths(base, {"budget.go": "decode_budget.go", "keep.go": "taken.go"}, "m"))
+        self.assertEqual({"decode_budget.go", "taken.go", "keep.go"}, set(moved))
+
+    def test_merge_puts_upstream_edits_in_the_moved_file(self):
+        base = self.commit({"budget.go": OLD_BUDGET})
+        ps.git("branch", "up")
+        os.rename("budget.go", "decode_budget.go")
+        ours = self.commit({"budget.go": "package x\nfunc NewBudget() {}\n"})
+        ps.git("checkout", "-q", "up")
+        up = self.commit({"budget.go": OLD_BUDGET.replace("old7()", "renamed7()")})
+        moves = ps.split_renames(Rules(), base, ours)
+        bp = ps.move_paths(base, moves, "b")
+        upp = ps.move_paths(up, moves, "u", parent=bp)
+        out = ps.git("merge-tree", "--write-tree", f"--merge-base={bp}", ours, upp, check=False)
+        self.assertEqual(0, out.returncode, out.stdout)
+        tree = out.stdout.decode().split()[0]
+        self.assertIn(b"renamed7()", ps.git("show", f"{tree}:decode_budget.go").stdout)
+        self.assertEqual(b"package x\nfunc NewBudget() {}\n", ps.git("show", f"{tree}:budget.go").stdout)
+
+
+class RemovedTests(GitRepo):
+    def test_test_dropped_from_a_package_that_keeps_code_is_reported(self):
+        ours = self.commit({"pkg/a.go": "package pkg\n", "pkg/a_test.go": "package pkg\n",
+                            "gone/b.go": "package gone\n", "gone/b_test.go": "package gone\n"})
+        res = self.commit({"pkg/a_test.go": None, "gone/b.go": None, "gone/b_test.go": None})
+        self.assertEqual(["pkg/a_test.go"], ps.removed_tests(Rules(), ours, res))
+
+
+class KeptPrairieTests(GitRepo):
+    def resolve(self, path):
+        base = self.commit({path: "package a\n\nfunc TestA() {}\n", "a.go": "package a\n"})
+        ps.git("branch", "up")
+        ours = self.commit({path: "package a\n\nfunc TestA() {}\nfunc TestPrairie() {}\n"})
+        ps.git("checkout", "-q", "up")
+        up = self.commit({path: None})
+        out = ps.git("merge-tree", "--write-tree", "--name-only", "--no-messages", f"--merge-base={base}", ours, up,
+                     check=False).stdout.decode().split()
+        r = Rules()
+        r.regen = []
+        return ps.autoresolve_tree(r, ps.Cat(), out[0], out[1:], up, base, ours), ours
+
+    def test_upstream_deleting_a_test_prairie_changed_keeps_prairies_test(self):
+        (tree, left, stats), ours = self.resolve("a_test.go")
+        self.assertEqual([], left)
+        self.assertEqual(["a_test.go"], stats["kept_prairie_tests"])
+        self.assertEqual(ps.tree_map(ours)["a_test.go"], ps.tree_map(tree)["a_test.go"])
+
+    def test_upstream_deleting_other_prairie_changed_files_still_wins(self):
+        (tree, left, stats), _ = self.resolve("a_helper.go")
+        self.assertNotIn("a_helper.go", ps.tree_map(tree))
+        self.assertEqual(1, len(stats["upstream_deleted_prairie_modified"]))
