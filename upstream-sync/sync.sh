@@ -35,6 +35,7 @@ if [ ! -d "$clone/.git" ]; then
   git clone --quiet -c core.autocrlf=false -c core.eol=lf "https://github.com/$ORG/$fork" "$clone"
 fi
 cd "$clone"
+git worktree prune   # drop worktrees whose folders were deleted, or their branches stay locked
 # LF checkouts on Windows too (worktrees share this config): CRLF breaks MERGE_HEAD, the
 # invariants list and gofmt.
 git config core.autocrlf false

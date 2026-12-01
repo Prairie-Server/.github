@@ -31,7 +31,8 @@
     ".github/PULL_REQUEST_TEMPLATE.md",
     "CONTRIBUTING.md",
     "README.md",
-    "TRADEMARK.md"
+    "TRADEMARK.md",
+    "iosApp/iosApp/Assets.xcassets/TVAppIcon.brandassets/*"
   ],
   "regen": [],
   "drop": [],
@@ -45,5 +46,19 @@
     "silo.uiCustomization.server.profile.mobile",
     "silo.uiCustomization.server.profile.tv",
     "x-silo-original"
-  ]
+  ],
+  "coverage_gate": {
+    "scope": [
+      "iosApp/iosApp/Networking/*"
+    ],
+    "tests": [
+      "iosApp/Tests/*.swift"
+    ],
+    "test_list": {
+      "file": ".github/workflows/unit-tests.yml",
+      "regex": "PrairieNetworkingTests/(\\w+)",
+      "path": "iosApp/Tests/{}.swift"
+    },
+    "excludes_file": "scripts/check-xccov-coverage.sh"
+  }
 }

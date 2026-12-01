@@ -64,7 +64,9 @@ Hunks are diff3 style: `<<<<<<< origin/main` (Prairie) / `||||||| refs/prairie-s
 (rebranded merge-base) / `=======` / `>>>>>>> refs/prairie-sync/upstream` (rebranded upstream).
 
 - See what each side meant: `git diff refs/prairie-sync/base origin/main -- <f>` (Prairie) and
-  `git diff refs/prairie-sync/base refs/prairie-sync/upstream -- <f>` (upstream).
+  `git diff refs/prairie-sync/base refs/prairie-sync/upstream -- <f>` (upstream). The merge is
+  staged, so plain `git diff` shows nothing; use `git diff HEAD -- <f>` (or `--cached`) to see
+  what the merge changes against Prairie main.
 - **Keep both intents.** Take upstream's new structure and re-apply Prairie's change on top. If
   upstream renamed or removed an API Prairie code calls, port the Prairie code.
 - If both sides added the same field, function or constant, keep **one**.
@@ -90,6 +92,9 @@ merge and runs `audit` and the repo's `scripts/check-prairie-invariants.sh`. The
 | **declared twice** | both sides added the same Go top-level name or Swift/Kotlin stored property. Keep one. |
 | lost Prairie lines | Prairie customizations no longer present. Each is intended (upstream rewrote that code) or a lost feature; check them. |
 | new Silo tokens | rebrand them, or add them to `protect_tokens` if deliberate |
+| **dropped by resolution** | lines both Prairie and upstream had (modulo brand words) that the result lost. A clean merge keeps them, so a resolution deleted code neither side removed. Restore them. |
+| **coverage gaps** | new upstream files inside the rules' `coverage_gate` scope (apple `Networking/`, android `commonMain`) that no gated test names. Add the test to the gated list (apple: `unit-tests.yml`) or exclude the file in the coverage script before CI's coverage gate fails. |
+| Prairie files on changed upstream | Prairie-only files (tests, hosts) that use types declared in files upstream changed. No conflict, but they can break or test stale behaviour. Review, not an error. |
 
 The two compile-break checks stop the push unless `--force`. They're grep-level, with no
 compiler. They catch what took several CI rounds in past syncs (duplicate fields from both sides,
@@ -127,20 +132,13 @@ that the test is stale. Don't edit `scripts/prairie-invariants.txt` to make it p
   entry next to their siblings, or the build fails with "cannot find X in scope".
 - **prairie-apple `Package.resolved`:** take upstream's raw bytes; its pins must match the merged
   `project.yml` package config.
-- **prairie-apple test-selector gates** must be re-sealed in the sync PR:
-  `scripts/ci/apple-test-source-ownership.json` must list the merged tree's
-  `iosApp/Tests/**/*.swift`; update `TEST_SOURCE_OWNERSHIP_SHA256` and the count in
-  `scripts/ci/select-apple-platforms.py`; then recompute `controller_sha256` in
-  `scripts/ci/apple-test-selector-contract.json` (sha256 of
-  `json.dumps({path: {mode, sha256}}, sort_keys=True, separators=(",", ":"))` over the three
-  SELECTOR_FILES).
 - **prairie-apple `PrairieNetworkingHost`** (a Prairie-only CI target in `iosApp/project.yml`) lists
-  its sources by hand. Each sync, add any new upstream file that the Networking code now depends on.
-- **Go plugin repos (`prairie-plugins`, `prairie-plugin-*`) `go.mod`:** keep Prairie's pinned
-  `github.com/prairie-server/prairie-plugin-sdk` require line. The rebranded upstream line carries a
-  Silo SDK version or pseudo-version that doesn't exist in prairie-plugin-sdk. The rules can't pin a
-  single line (only whole files via `ours`), so check it by hand. `go.sum` is regenerated (`go mod
-  tidy`); don't hand-merge it.
+  its sources by hand. Each sync, add any new upstream file that the Networking code now depends on
+  (the audit's "Prairie files on changed upstream" and "coverage gaps" point at them).
+- **Go plugin repos (`prairie-plugins`, `prairie-plugin-*`) `go.mod`:** the rules' `pin_lines` keep
+  Prairie's `github.com/prairie-server/prairie-plugin-sdk` require line on both rebranded sides, so
+  upstream's SDK version (which doesn't exist in prairie-plugin-sdk) never reaches the merge.
+  `go.sum` is regenerated (`go mod tidy`); don't hand-merge it.
 - **Scripts upstream deleted that Prairie's workflows still call** (e.g. `scripts/ci/resolve-platform.sh`):
   workflows are `ours`, so they survive while the script goes. `finish.sh` lists workflow references
   to files present on Prairie `main` but gone after the merge and stops the push. Restore the script
@@ -161,6 +159,16 @@ python3 prairie_sync.py --rules rules/<repo>.json learn       # per-token kept/r
 
 Rules files also carry `regen_cmds`, the shell commands the automation runs on a sync PR branch
 to rebuild generated files. Keep them in step with the repo's Makefile.
+
+`pin_lines` (`{"glob": ["regex", ...]}`) keeps single lines at Prairie's version: when building
+both rebranded sides, a line matching a regex is replaced by Prairie main's matching line, so the
+merge never touches it (e.g. the SDK require line in Go `go.mod`). Use it instead of `ours` when
+the rest of the file should still follow upstream.
+
+`coverage_gate` tells `audit` which new upstream files a coverage gate will measure: `scope`
+(globs), `tests` (globs of test files), optional `test_list` (`file`, `regex`, `path`: when the
+gated CI job runs only a listed subset of tests) and optional `excludes_file` (the coverage
+script's exclude list).
 
 `protect_tokens` holds Silo names Prairie deliberately kept: DB columns, persisted keys,
 the `x-silo-*` OpenAPI extensions Prairie kept, local identifiers the fork never renamed. A token in this list

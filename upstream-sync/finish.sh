@@ -63,7 +63,11 @@ d = json.load(open(sys.argv[1]))
 print(f"markers: {len(d['markers'])}   dangling symbols: {len(d.get('dangling_symbols', {}))}   "
       f"duplicate decls: {len(d.get('duplicate_decls', {}))}   files with lost Prairie lines: "
       f"{len(d['lost_prairie_lines'])}   new Silo tokens: {len(d['silo_tokens'])}")
-for k, title in (("dangling_symbols", "used but declared nowhere"), ("duplicate_decls", "declared twice")):
+print(f"dropped by resolution: {len(d.get('evil_merge_lines', {}))}   coverage gaps: "
+      f"{len(d.get('coverage_gaps', {}))}   Prairie files on changed upstream: "
+      f"{len(d.get('prairie_files_on_changed_upstream', {}))}")
+for k, title in (("dangling_symbols", "used but declared nowhere"), ("duplicate_decls", "declared twice"),
+                 ("evil_merge_lines", "dropped by resolution"), ("coverage_gaps", "not in coverage-gated tests")):
     for n, locs in list(d.get(k, {}).items())[:40]:
         print(f"  {title}: {n}  {', '.join(locs[:2])}")
 PY
@@ -108,12 +112,13 @@ else
   pr=$(gh pr list --repo "$repo" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
 fi
 if [ -z "$pr" ]; then
-  url=$(gh pr create --repo "$repo" --base main --head "$BRANCH" --title "$title" --body-file "$body")
+  # A 502 can land after the PR was created: look for it before each retry instead of opening a second one.
+  url=$(GH_RETRY_CHECK="gh pr list --repo '$repo' --head '$BRANCH' --state open --json url --jq '.[0].url // empty'"         gh_retry gh pr create --repo "$repo" --base main --head "$BRANCH" --title "$title" --body-file "$body")
   pr=${url##*/}
   echo "opened $url"
 fi
 rm -f "$body"
 comment=$(mktemp)
 python3 "$SYNC_PY" render audit "$audit" > "$comment"
-upsert_audit_comment "$repo" "$pr" "$comment"; rm -f "$comment"
+gh_retry upsert_audit_comment "$repo" "$pr" "$comment"; rm -f "$comment"
 echo "PR #$pr updated. Land it with \"Create a merge commit\", never squash."
