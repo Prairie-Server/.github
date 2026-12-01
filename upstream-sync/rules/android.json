@@ -69,5 +69,13 @@
     "window.siloLastHl",
     "window.siloSearch",
     "x-silo-original"
-  ]
+  ],
+  "coverage_gate": {
+    "scope": [
+      "*/commonMain/*"
+    ],
+    "tests": [
+      "*/commonTest/*"
+    ]
+  }
 }

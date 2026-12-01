@@ -80,6 +80,14 @@ class Rebrander:
         self.drop = r.get("drop", [])
         # Generated files: on conflict take upstream's version and regenerate afterwards.
         self.regen = r.get("regen", [])
+        # {glob: [line regex]}: lines where the fork's version always wins (e.g. the SDK require
+        # in go.mod). Both rebranded sides get ours' line, so the merge never touches it.
+        self.pin_lines = {g: [re.compile(p.encode()) for p in ps] for g, ps in r.get("pin_lines", {}).items()}
+        # Coverage-gated scope: new upstream files there need a test the gated CI job runs.
+        self.coverage_gate = r.get("coverage_gate")
+
+    def pins(self, p):
+        return [rx for g, rxs in self.pin_lines.items() if fnmatch.fnmatch(p, g) for rx in rxs]
 
     def map_go_module(self, ours, upstream):
         """Forks renamed on top of the rebrand (silo-plugin-tmdb -> prairie-plugin-metadata-tmdb)
@@ -211,6 +219,9 @@ def rebranded_commit(rb, cat, src, ref, msg, parent=None, ours_tree=None):
             new = rb.path(data.decode(errors="surrogateescape")).encode(errors="surrogateescape")
         else:
             new = rb.blob(path, data)
+            pins = rb.pins(np) if ours_tree is not None and np in ours_tree else []
+            if pins:
+                new = pin_lines(new, cat.get(ours_tree[np][1]), pins)
         if new == data:
             entries.append((mode, oid, np))
         elif any(fnmatch.fnmatch(np, g) for g, _ in rb.format):
@@ -237,6 +248,23 @@ def rebranded_commit(rb, cat, src, ref, msg, parent=None, ours_tree=None):
     if fi.wait() != 0:
         sys.exit("fast-import failed")
     return rev(ref)
+
+
+def pin_lines(data, ours_data, rxs):
+    """Replace each line of data matching one of rxs with ours' first line matching the same
+    regex (keeping data's line ending). Lines ours lacks are left alone."""
+    olines = ours_data.splitlines()
+    out = []
+    for l in data.splitlines(keepends=True):
+        body = l.rstrip(b"\r\n")
+        for rx in rxs:
+            if rx.search(body):
+                m = next((x for x in olines if rx.search(x)), None)
+                if m is not None:
+                    l = m.rstrip(b"\r") + l[len(body):]
+                break
+        out.append(l)
+    return b"".join(out)
 
 
 def tree_map(commit):
@@ -684,6 +712,119 @@ def added_lines(a, b, path):
     return res
 
 
+def _meaningful(s):
+    return len(s) >= 6 and not re.fullmatch(r"[\W_]+", s)
+
+
+def _key(s):
+    return norm([s.encode(errors="surrogateescape")]).lower()
+
+
+def _text(cat, oid):
+    d = cat.get(oid)
+    return None if b"\x00" in d[:8000] else d.decode(errors="replace")
+
+
+def evil_merge_lines(cat, ours_t, up_t, res_t, changed, skip, per_file=20, limit=60):
+    """Lines both sides had (ours and rebranded upstream) that the result dropped. A clean
+    3-way merge keeps such a line, so its absence means a resolution (by hand or by an agent)
+    deleted code neither side asked to delete. Brand words and whitespace don't count."""
+    out = {}
+    for p in changed:
+        if skip(p) or not all(p in t and t[p][0] != "160000" for t in (ours_t, up_t, res_t)):
+            continue
+        o, u, r = (_text(cat, t[p][1]) for t in (ours_t, up_t, res_t))
+        if o is None or u is None or r is None:
+            continue
+        up_keys = {_key(l) for l in u.splitlines()}
+        res_keys = {_key(l) for l in r.splitlines()}
+        lost = []
+        for l in o.splitlines():
+            s = l.strip()
+            if _meaningful(s) and s not in lost and _key(s) in up_keys and _key(s) not in res_keys:
+                lost.append(s)
+        if lost:
+            out[p] = lost[:per_file]
+            if len(out) >= limit:
+                break
+    return out
+
+
+def coverage_gaps(cat, gate, res_t, added):
+    """Files the sync added inside a coverage-gated scope that no gated test names.
+
+    gate (rules "coverage_gate"):
+      scope          path globs the coverage gate measures
+      tests          path globs of test files (used when there is no test_list)
+      test_list      {"file", "regex", "path"}: the gated job runs only the tests the regex finds
+                     in file; path ("iosApp/Tests/{}.swift") maps each match to its source
+      excludes_file  a file listing excluded sources by name (e.g. the coverage script)
+    A file counts as covered when a counted test mentions any name it declares."""
+    if not gate:
+        return {}
+    cand = [p for p in added if p in res_t and p.endswith(CODE_EXT)
+            and any(fnmatch.fnmatch(p, g) for g in gate.get("scope", []))]
+    if not cand:
+        return {}
+    ef = gate.get("excludes_file")
+    excl = (_text(cat, res_t[ef][1]) or "") if ef and ef in res_t else ""
+    cand = [p for p in cand if not re.search(r"/" + re.escape(os.path.basename(p)) + r"[\"'\s]", excl)]
+    tl = gate.get("test_list")
+    if tl and tl.get("file") in res_t:
+        names = re.findall(tl["regex"], _text(cat, res_t[tl["file"]][1]) or "")
+        tests = [tl["path"].format(n) for n in names]
+    else:
+        tests = [p for p in res_t if any(fnmatch.fnmatch(p, g) for g in gate.get("tests", []))]
+    words = set()
+    for t in tests:
+        if t in res_t:
+            words.update(re.findall(r"[A-Za-z_]\w*", _text(cat, res_t[t][1]) or ""))
+    out = {}
+    for p in cand:
+        decl = {n for n in declared(cat, {p: res_t[p][1]}) if len(n) >= 4 and n not in KEYWORDS}
+        if not decl & words:
+            out[p] = sorted(decl)[:5]
+    return out
+
+
+TEST_PATH_RE = re.compile(r"(?:^|/)(?:tests?|Tests|\w*Tests|commonTest|androidTest|androidUnitTest|jvmTest|"
+                          r"iosTest|__tests__)/|_test\.go$|Tests?\.(?:swift|kt)$|\.(?:test|spec)\.tsx?$")
+TYPE_RE = {".go": DECL_RE[".go"][1], ".swift": DECL_RE[".swift"][0], ".kt": DECL_RE[".kt"][0],
+           ".kts": DECL_RE[".kt"][0], ".ts": DECL_RE[".ts"][0], ".tsx": DECL_RE[".ts"][0]}
+LANG = {".go": "go", ".swift": "swift", ".kt": "kt", ".kts": "kt", ".ts": "ts", ".tsx": "ts"}
+
+
+def prairie_dependents(cat, base_t, ours_t, up_t, skip, limit=40):
+    """Prairie-only files (in ours, not in rebrand(base)) that name types declared in files
+    upstream changed. Upstream's change can break or invalidate them without any conflict:
+    Prairie-only tests pinned to old behaviour, Prairie hosts calling a reshaped API. Tests
+    are listed first."""
+    owner = {}   # (lang, type name) -> upstream file that changed and declares it
+    for p, (m, o) in up_t.items():
+        ext = os.path.splitext(p)[1]
+        if ext not in TYPE_RE or m == "160000" or skip(p) or TEST_PATH_RE.search(p):
+            continue
+        if p in base_t and base_t[p][1] == o:
+            continue   # unchanged upstream
+        txt = _text(cat, o) or ""
+        for n in TYPE_RE[ext].findall(txt):
+            if len(n) >= 5:
+                owner.setdefault((LANG[ext], n), p)
+    out = {}
+    mine = sorted((p for p in ours_t if p not in base_t and os.path.splitext(p)[1] in LANG
+                   and ours_t[p][0] != "160000" and not skip(p)),
+                  key=lambda p: (not TEST_PATH_RE.search(p), p))
+    for p in mine:
+        lang = LANG[os.path.splitext(p)[1]]
+        words = set(WORD_RE.findall(STRIP_RE.sub("", _text(cat, ours_t[p][1]) or "")))
+        hits = sorted({owner[(lang, w)] for w in words if (lang, w) in owner} - {p})
+        if hits:
+            out[p] = hits[:5]
+            if len(out) >= limit:
+                break
+    return out
+
+
 def cmd_audit(a):
     rb = Rebrander(a.rules)
     rb.map_go_module(a.ours, a.upstream)
@@ -726,13 +867,22 @@ def cmd_audit(a):
     # 4./5. Compile breaks a grep can see: names that no longer exist but are still used,
     #       and names now declared twice.
     skip = lambda p: rb.skipped(p) or any(fnmatch.fnmatch(p, g) for g in rb.regen)
+    ut = tree_map(upp)
+    changed = [x for x in git("diff", "-z", "--name-only", "--no-renames", "--diff-filter=AM", ours, res).stdout.decode().split("\0") if x]
     if not a.no_symbols:
-        report["dangling_symbols"] = dangling_symbols(cat, ot, tree_map(upp), rt, skip)
-        changed = [x for x in git("diff", "-z", "--name-only", "--no-renames", "--diff-filter=AM", ours, res).stdout.decode().split("\0") if x]
+        report["dangling_symbols"] = dangling_symbols(cat, ot, ut, rt, skip)
         report["duplicate_decls"] = duplicate_decls(cat, rt, changed, skip)
+    # 6. Lines both sides had that the resolution dropped (an "evil merge").
+    report["evil_merge_lines"] = evil_merge_lines(cat, ot, ut, rt, changed, skip)
+    # 7. New upstream files in a coverage-gated scope that no gated test exercises.
+    added = [x for x in git("diff", "-z", "--name-only", "--no-renames", "--diff-filter=A", ours, res).stdout.decode().split("\0") if x]
+    report["coverage_gaps"] = coverage_gaps(cat, rb.coverage_gate, rt, added)
+    # 8. Prairie-only files built on types upstream just changed (review, not an error).
+    report["prairie_files_on_changed_upstream"] = prairie_dependents(cat, tree_map(bp), ot, ut, skip)
     print(json.dumps(report, indent=2))
     bad = bool(report["markers"]) or (a.strict and any(report.get(k) for k in
-          ("lost_prairie_lines", "silo_tokens", "dangling_symbols", "duplicate_decls")))
+          ("lost_prairie_lines", "silo_tokens", "dangling_symbols", "duplicate_decls",
+           "evil_merge_lines", "coverage_gaps")))
     sys.exit(1 if bad else 0)
 
 
@@ -789,7 +939,12 @@ def cmd_render(a):
         w(f"| likely compile breaks: names used but declared nowhere | {'⚠️ ' if dg else ''}{len(dg)} |")
         w(f"| likely compile breaks: names declared twice | {'⚠️ ' if dp else ''}{len(dp)} |")
         w(f"| files with Prairie lines no longer present | {len(lost)} |")
-        w(f"| Silo tokens added by the sync | {len(toks)} |\n")
+        w(f"| Silo tokens added by the sync | {len(toks)} |")
+        ev, cg = d.get("evil_merge_lines", {}), d.get("coverage_gaps", {})
+        dep = d.get("prairie_files_on_changed_upstream", {})
+        w(f"| lines both sides kept that the resolution dropped | {'⚠️ ' if ev else ''}{len(ev)} |")
+        w(f"| new files in a coverage-gated scope no gated test names | {'⚠️ ' if cg else ''}{len(cg)} |")
+        w(f"| Prairie-only files using types upstream changed (review) | {len(dep)} |\n")
         if mk:
             w("**Conflict markers**" + lst(mk))
         if dg:
@@ -806,6 +961,19 @@ def cmd_render(a):
               "Prairie change:\n")
             for p_, ls in list(lost.items())[:80]:
                 w(f"<details><summary><code>{p_}</code> ({len(ls)})</summary>\n\n```\n" + "\n".join(ls) + "\n```\n</details>")
+        if ev:
+            w("\n**Dropped by the resolution.** Ours and upstream both had these lines, so a clean merge keeps them; "
+              "a hand or agent resolution deleted them:\n")
+            for p_, ls in list(ev.items())[:40]:
+                w(f"<details><summary><code>{p_}</code> ({len(ls)})</summary>\n\n```\n" + "\n".join(ls) + "\n```\n</details>")
+        if cg:
+            w("\n**Untested in the coverage gate.** Add a test to the gated list, or exclude the file in the coverage script:\n")
+            for p_, ns in cg.items():
+                w(f"- `{p_}`" + (" (declares " + ", ".join(f"`{n}`" for n in ns) + ")" if ns else ""))
+        if dep:
+            w("\n**Prairie-only files built on types upstream changed.** No conflict, but check they still hold:\n")
+            for p_, ups in dep.items():
+                w(f"- `{p_}` → " + ", ".join(f"`{x}`" for x in ups[:3]))
         if toks:
             w("\n**Silo tokens added by this sync.** Rebrand them, or add them to the rules' `protect_tokens` if intentional:\n")
             for t, ps in list(toks.items())[:100]:

@@ -59,3 +59,24 @@ need_go_if_formatting() {
     die "these rules run gofmt on rebranded Go files; put Go on PATH"
   fi
 }
+
+# gh_retry <cmd...>: run a gh command, retrying up to 3 times on GitHub 5xx errors (a 502 can
+# arrive after the write succeeded, so callers re-check state before retrying a create).
+# GH_RETRY_CHECK, if set, is a command run before each retry; when it prints something, that
+# output is taken as the result and the retry is skipped.
+gh_retry() {
+  local i out err rc
+  err=$(mktemp)
+  for i in 1 2 3; do
+    rc=0; out=$("$@" 2>"$err") || rc=$?
+    if [ $rc = 0 ] || ! grep -qE 'HTTP 5[0-9][0-9]|50[234] |Bad Gateway|Service Unavailable|Gateway Timeout' "$err" || [ $i = 3 ]; then
+      cat "$err" >&2; rm -f "$err"; [ -z "$out" ] || printf '%s\n' "$out"; return $rc
+    fi
+    echo "gh: server error, retrying ($i/3) ..." >&2
+    sleep $((i * 5))
+    if [ -n "${GH_RETRY_CHECK:-}" ]; then
+      out=$(eval "$GH_RETRY_CHECK" 2>/dev/null || true)
+      if [ -n "$out" ]; then rm -f "$err"; printf '%s\n' "$out"; return 0; fi
+    fi
+  done
+}

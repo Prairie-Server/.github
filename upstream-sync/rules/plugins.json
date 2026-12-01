@@ -6,6 +6,10 @@
   ],
   "content": [
     [
+      "github\\.com/Silo-Server/silo-plugin-sdk",
+      "github.com/prairie-server/prairie-plugin-sdk"
+    ],
+    [
       "Silo-Server/silo-",
       "Prairie-Server/prairie-"
     ],
@@ -50,5 +54,10 @@
   "regen_cmds": [
     "[ ! -f go.mod ] || go mod tidy",
     "[ ! -f go.mod ] || git diff -z --name-only --diff-filter=AM origin/main...HEAD -- '*.go' | grep -zv '[.]pb[.]go$' | xargs -0r go run golang.org/x/tools/cmd/goimports@v0.38.0 -format-only -local \"$(go list -m)\" -w"
-  ]
+  ],
+  "pin_lines": {
+    "go.mod": [
+      "(?i)^\\s*(?:require\\s+)?github\\.com/prairie-server/prairie-plugin-sdk\\s"
+    ]
+  }
 }

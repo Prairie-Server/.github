@@ -150,5 +150,250 @@ class VersionBump(unittest.TestCase):
         self.assertEqual((b'{\n  "version": "1.2.30",\n}\n', 0, {"version-max": 1}), (out, left, stats))
 
 
+class PinLines(unittest.TestCase):
+    def test_go_require_line_is_pinned_from_ours(self):
+        data = b"require github.com/foo/bar v1.0.0\n"
+        ours = b"require github.com/foo/bar v2.3.4\n"
+        rx = ps.re.compile(b"require github.com/foo/bar v[0-9.]+")
+        self.assertEqual(
+            ps.pin_lines(data, ours, [rx]),
+            b"require github.com/foo/bar v2.3.4\n",
+        )
+
+    def test_crlf_line_ending_is_preserved(self):
+        data = b"require github.com/foo/bar v1.0.0\r\n"
+        ours = b"require github.com/foo/bar v2.3.4\n"
+        rx = ps.re.compile(b"require github.com/foo/bar v[0-9.]+")
+        self.assertEqual(
+            ps.pin_lines(data, ours, [rx]),
+            b"require github.com/foo/bar v2.3.4\r\n",
+        )
+
+    def test_no_ours_match_leaves_line_unchanged(self):
+        data = b"require github.com/foo/bar v1.0.0\n"
+        ours = b"require github.com/other/bar v2.3.4\n"
+        rx = ps.re.compile(b"require github.com/foo/bar v[0-9.]+")
+        self.assertEqual(ps.pin_lines(data, ours, [rx]), data)
+
+    def test_first_matching_ours_line_is_used(self):
+        data = b"require github.com/foo/bar v1.0.0\n"
+        ours = b"require github.com/foo/bar v2.0.0\nrequire github.com/foo/bar v3.0.0\n"
+        rx = ps.re.compile(b"require github.com/foo/bar v[0-9.]+")
+        self.assertEqual(
+            ps.pin_lines(data, ours, [rx]),
+            b"require github.com/foo/bar v2.0.0\n",
+        )
+
+
+class EvilMergeLines(unittest.TestCase):
+    def test_line_present_in_both_sides_but_missing_from_result_is_reported(self):
+        cat = FakeCat({
+            "ours": "let total = a + b\nkeep()\n",
+            "up": "  let total = a + b\n",
+            "res": "keep()\n",
+        })
+        ours_t = {"file.swift": ("100644", "ours")}
+        up_t = {"file.swift": ("100644", "up")}
+        res_t = {"file.swift": ("100644", "res")}
+
+        out = ps.evil_merge_lines(
+            cat,
+            ours_t,
+            up_t,
+            res_t,
+            ["file.swift"],
+            never,
+        )
+        self.assertEqual(out, {"file.swift": ["let total = a + b"]})
+
+    def test_line_only_ours_had_is_not_reported(self):
+        cat = FakeCat({
+            "ours": "Silo Widget\n",
+            "up": "Other Widget\n",
+            "res": "",
+        })
+        ours_t = {"file.swift": ("100644", "ours")}
+        up_t = {"file.swift": ("100644", "up")}
+        res_t = {"file.swift": ("100644", "res")}
+
+        out = ps.evil_merge_lines(
+            cat,
+            ours_t,
+            up_t,
+            res_t,
+            ["file.swift"],
+            never,
+        )
+        self.assertEqual(out, {})
+
+    def test_brand_word_difference_counts_as_present_in_both(self):
+        cat = FakeCat({
+            "ours": "Silo Widget\n",
+            "up": "Prairie Widget\n",
+            "res": "",
+        })
+        ours_t = {"file.swift": ("100644", "ours")}
+        up_t = {"file.swift": ("100644", "up")}
+        res_t = {"file.swift": ("100644", "res")}
+
+        out = ps.evil_merge_lines(
+            cat,
+            ours_t,
+            up_t,
+            res_t,
+            ["file.swift"],
+            never,
+        )
+        self.assertEqual(out, {"file.swift": ["Silo Widget"]})
+
+    def test_result_containing_rebranded_line_is_not_reported(self):
+        cat = FakeCat({
+            "ours": "Silo Widget\n",
+            "up": "Prairie Widget\n",
+            "res": "Prairie Widget\n",
+        })
+        ours_t = {"file.swift": ("100644", "ours")}
+        up_t = {"file.swift": ("100644", "up")}
+        res_t = {"file.swift": ("100644", "res")}
+
+        out = ps.evil_merge_lines(
+            cat,
+            ours_t,
+            up_t,
+            res_t,
+            ["file.swift"],
+            never,
+        )
+        self.assertEqual(out, {})
+
+
+class CoverageGaps(unittest.TestCase):
+    def test_added_declared_type_without_test_is_reported(self):
+        t, cat = tree({
+            "iosApp/iosApp/Networking/Foo.swift": "struct WidgetPoller {}\n",
+        })
+        gate = {
+            "scope": ["iosApp/iosApp/Networking/*.swift"],
+            "tests": ["iosApp/Tests/*.swift"],
+        }
+        out = ps.coverage_gaps(cat, gate, t, ["iosApp/iosApp/Networking/Foo.swift"])
+        self.assertEqual(out, {"iosApp/iosApp/Networking/Foo.swift": ["WidgetPoller"]})
+
+    def test_test_mentioning_declared_type_covers_it(self):
+        t, cat = tree({
+            "iosApp/iosApp/Networking/Foo.swift": "struct WidgetPoller {}\n",
+            "iosApp/Tests/FooTests.swift": "func testWidgetPoller() { WidgetPoller() }\n",
+        })
+        gate = {
+            "scope": ["iosApp/iosApp/Networking/*.swift"],
+            "tests": ["iosApp/Tests/*.swift"],
+        }
+        out = ps.coverage_gaps(cat, gate, t, ["iosApp/iosApp/Networking/Foo.swift"])
+        self.assertEqual(out, {})
+
+    def test_test_list_mode_only_counts_tests_named_by_regex(self):
+        t, cat = tree({
+            "iosApp/iosApp/Networking/Foo.swift": "struct WidgetPoller {}\n",
+            "iosApp/Tests/FooTests.swift": "func testWidgetPoller() { WidgetPoller() }\n",
+            "iosApp/Tests/test_list.txt": "OtherTests\n",
+        })
+        gate = {
+            "scope": ["iosApp/iosApp/Networking/*.swift"],
+            "test_list": {
+                "file": "iosApp/Tests/test_list.txt",
+                "regex": r"FooTests",
+                "path": "iosApp/Tests/{}.swift",
+            },
+        }
+        out = ps.coverage_gaps(cat, gate, t, ["iosApp/iosApp/Networking/Foo.swift"])
+        self.assertEqual(out, {"iosApp/iosApp/Networking/Foo.swift": ["WidgetPoller"]})
+
+    def test_test_list_mode_counts_test_named_by_regex(self):
+        t, cat = tree({
+            "iosApp/iosApp/Networking/Foo.swift": "struct WidgetPoller {}\n",
+            "iosApp/Tests/FooTests.swift": "func testWidgetPoller() { WidgetPoller() }\n",
+            "iosApp/Tests/test_list.txt": "FooTests\n",
+        })
+        gate = {
+            "scope": ["iosApp/iosApp/Networking/*.swift"],
+            "test_list": {
+                "file": "iosApp/Tests/test_list.txt",
+                "regex": r"FooTests",
+                "path": "iosApp/Tests/{}.swift",
+            },
+        }
+        out = ps.coverage_gaps(cat, gate, t, ["iosApp/iosApp/Networking/Foo.swift"])
+        self.assertEqual(out, {})
+
+    def test_excludes_file_excludes_matching_source(self):
+        t, cat = tree({
+            "iosApp/iosApp/Networking/Foo.swift": "struct WidgetPoller {}\n",
+            "iosApp/coverage_script.sh": 'exclude "/Networking/Foo.swift"\n',
+        })
+        gate = {
+            "scope": ["iosApp/iosApp/Networking/*.swift"],
+            "tests": ["iosApp/Tests/*.swift"],
+            "excludes_file": "iosApp/coverage_script.sh",
+        }
+        out = ps.coverage_gaps(cat, gate, t, ["iosApp/iosApp/Networking/Foo.swift"])
+        self.assertEqual(out, {})
+
+
+class PrairieDependents(unittest.TestCase):
+    def test_prairie_only_file_referencing_changed_upstream_type_is_reported(self):
+        base_t = {
+            "iosApp/iosApp/Networking/Session.swift": ("100644", "base_session"),
+        }
+        ours_t = {
+            "iosApp/iosApp/Networking/Session.swift": ("100644", "base_session"),
+            "iosApp/iosApp/Networking/PrairieHost.swift": ("100644", "host"),
+        }
+        up_t = {
+            "iosApp/iosApp/Networking/Session.swift": ("100644", "up_session"),
+        }
+        cat = FakeCat({
+            "base_session": "class SessionStore {}\n",
+            "up_session": "class SessionStore {}\n",
+            "host": "let store = SessionStore()\n",
+        })
+
+        out = ps.prairie_dependents(
+            cat,
+            base_t,
+            ours_t,
+            up_t,
+            never,
+        )
+        self.assertEqual(
+            out,
+            {"iosApp/iosApp/Networking/PrairieHost.swift": ["iosApp/iosApp/Networking/Session.swift"]},
+        )
+
+    def test_unchanged_upstream_file_is_not_reported(self):
+        base_t = {
+            "iosApp/iosApp/Networking/Session.swift": ("100644", "session"),
+        }
+        ours_t = {
+            "iosApp/iosApp/Networking/Session.swift": ("100644", "session"),
+            "iosApp/iosApp/Networking/PrairieHost.swift": ("100644", "host"),
+        }
+        up_t = {
+            "iosApp/iosApp/Networking/Session.swift": ("100644", "session"),
+        }
+        cat = FakeCat({
+            "session": "class SessionStore {}\n",
+            "host": "let store = SessionStore()\n",
+        })
+
+        out = ps.prairie_dependents(
+            cat,
+            base_t,
+            ours_t,
+            up_t,
+            never,
+        )
+        self.assertEqual(out, {})
+
+
 if __name__ == "__main__":
     unittest.main()
