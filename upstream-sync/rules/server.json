@@ -177,5 +177,10 @@
     "make apiv2-fixtures",
     "cd web && pnpm install --no-frozen-lockfile && pnpm run generate:apiv2",
     "[ ! -f go.mod ] || git diff -z --name-only --diff-filter=AM origin/main...HEAD -- '*.go' | grep -zv '[.]pb[.]go$' | xargs -0r go run golang.org/x/tools/cmd/goimports@v0.38.0 -format-only -local \"$(go list -m)\" -w"
+  ],
+  "finish_checks": [
+    "command -v go >/dev/null || exit 125; go vet -tags prairie_node ./...",
+    "type pnpm >/dev/null 2>&1 || exit 125; cd web && pnpm exec tsc -b && pnpm run lint && pnpm run format:check",
+    "command -v golangci-lint >/dev/null || exit 125; golangci-lint run --new-from-rev=origin/main ./..."
   ]
 }

@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Finish an upstream sync started by sync.sh (people and agents).
 #
-#   upstream-sync/finish.sh [worktree] [--no-push] [--force]
+#   upstream-sync/finish.sh [worktree] [--no-push] [--force] [--no-checks]
 #
 # 1. Refuses while files are unmerged or conflict markers remain.
 # 2. Commits the merge if it isn't yet (plain `git commit`, so both parents are recorded).
+# 2b. Unless --no-checks: bumps Silo-module pins sync.sh flagged (go get), runs the rules'
+#    regen_cmds (go mod tidy, contracts, web API types, lockfile) and commits what changed, then
+#    runs the rules' finish_checks (the CI vet/typecheck/lint steps). A check whose tools are
+#    missing exits 125 and is skipped. Failing checks stop the push like compile breaks do.
 # 3. Runs the audit: conflict markers, likely compile breaks (names used but declared nowhere,
 #    names declared twice), lost Prairie lines, new Silo tokens. Also runs
 #    scripts/check-prairie-invariants.sh where the repo has it, and flags workflows that call
@@ -18,11 +22,12 @@
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 
-wt=.; push=1; force=0
+wt=.; push=1; force=0; checks=1
 for arg in "$@"; do
   case $arg in
     --no-push) push=0 ;;
     --force) force=1 ;;
+    --no-checks) checks=0 ;;
     -*) die "unknown flag $arg" ;;
     *) wt=$arg ;;
   esac
@@ -51,6 +56,48 @@ if [ -f "$gd/MERGE_HEAD" ]; then
 fi
 merge=$(git log --merges -1 --format=%H)
 up=$(git rev-parse "$merge^2")
+
+# 2b. pin bumps, regenerated files, CI checks
+failed_checks=()
+if [ "$checks" = 1 ]; then
+  # pnpm via npx when it isn't installed; regen and check commands run in child shells.
+  if ! command -v pnpm >/dev/null && command -v npx >/dev/null; then pnpm() { npx --yes pnpm@10 "$@"; }; export -f pnpm; fi
+  # Keep Go's parallelism (and memory) down: a full vet of the server can exhaust a small host.
+  export GOFLAGS="${GOFLAGS:--p=2}"
+  if [ -n "${DEP_BUMPS:-}" ] && command -v go >/dev/null; then
+    for b in $DEP_BUMPS; do
+      if grep -qF "${b%@*} " go.mod && ! grep -qF "${b#*@}" go.mod; then
+        echo "bumping $b (upstream needs a newer ${b%@*})" >&2
+        go get "$b" >/dev/null || failed_checks+=("go get $b")
+      fi
+    done
+  fi
+  mapfile -t cmds < <(rules_get "$RULES" regen_cmds)
+  ran=()
+  for c in "${cmds[@]}"; do
+    echo "regen: $c" >&2
+    if bash -c "$c" >/dev/null 2>"$gd/prairie-sync-regen.log"; then ran+=("$c")
+    else echo "  failed (skipped; see $gd/prairie-sync-regen.log)" >&2; tail -5 "$gd/prairie-sync-regen.log" >&2; fi
+  done
+  if [ -n "$(git status --porcelain)" ]; then
+    git add -A
+    msg=(-m "Regenerate generated files after the upstream sync" -m "Ran: ${ran[*]:-nothing}${DEP_BUMPS:+. Bumped: $DEP_BUMPS}")
+    [ -z "${SYNC_TRAILER:-}" ] || msg+=(-m "$SYNC_TRAILER")
+    git commit --quiet "${msg[@]}"
+    echo "committed regenerated files $(git rev-parse --short HEAD)"
+  fi
+  mapfile -t cmds < <(rules_get "$RULES" finish_checks)
+  for c in "${cmds[@]}"; do
+    echo "check: $c" >&2
+    log="$gd/prairie-sync-check.log"; crc=0
+    bash -c "$c" >"$log" 2>&1 || crc=$?
+    case $crc in
+      0) ;;
+      125) echo "  skipped (tools not installed)" >&2 ;;
+      *) echo "  FAILED:" >&2; tail -30 "$log" >&2; failed_checks+=("$c") ;;
+    esac
+  done
+fi
 
 # 3. audit
 audit="$gd/prairie-sync-audit.json"
@@ -86,8 +133,9 @@ gone=$(grep -hoE '[A-Za-z0-9_./-]+\.(sh|py|mjs|js|rb|ps1)\b' .github/workflows/*
   while read -r p; do git cat-file -e "origin/main:$p" 2>/dev/null && ! git cat-file -e "HEAD:$p" 2>/dev/null && echo "$p"; done || true)
 [ -z "$gone" ] || echo "workflows still call files this merge deleted:"$'\n'"$gone"
 breaks=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print(len(d.get("dangling_symbols",{}))+len(d.get("duplicate_decls",{})))' "$audit")
-if [ "$push" = 1 ] && [ "$force" = 0 ] && { [ "$breaks" != 0 ] || [ "$inv" != 0 ] || [ -n "$gone" ]; }; then
-  die "fix the likely compile breaks / invariants / deleted workflow scripts above, commit, and rerun (or --force if they are false positives)"
+[ ${#failed_checks[@]} = 0 ] || { echo "failed checks:"; printf '  %s\n' "${failed_checks[@]}"; }
+if [ "$push" = 1 ] && [ "$force" = 0 ] && { [ "$breaks" != 0 ] || [ "$inv" != 0 ] || [ -n "$gone" ] || [ ${#failed_checks[@]} != 0 ]; }; then
+  die "fix the likely compile breaks / invariants / deleted workflow scripts / failed checks above, commit, and rerun (or --force if they are false positives)"
 fi
 [ "$push" = 1 ] || { echo "not pushing (--no-push)"; exit 0; }
 

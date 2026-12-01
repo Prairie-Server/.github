@@ -85,6 +85,15 @@ class Rebrander:
         self.pin_lines = {g: [re.compile(p.encode()) for p in ps] for g, ps in r.get("pin_lines", {}).items()}
         # Coverage-gated scope: new upstream files there need a test the gated CI job runs.
         self.coverage_gate = r.get("coverage_gate")
+        # {old path: new path}: files Prairie moved where git's rename detection can't see it.
+        # Split renames (old content moved to a new file, a new file written at the old path)
+        # are found on their own; list others here.
+        self.renames = r.get("renames", {})
+        # Test files Prairie modified that upstream deleted: keep Prairie's version (upstream
+        # pruning its tests would drop Prairie's tests and its per-package coverage).
+        self.keep_tests = r.get("keep_deleted_tests", ["*_test.go", "*.test.ts", "*.test.tsx", "*.spec.ts",
+                                                      "*.spec.tsx", "*Test.kt", "*Tests.kt", "*Tests.swift",
+                                                      "*Test.swift", "test_*.py", "*_test.py"])
 
     def pins(self, p):
         return [rx for g, rxs in self.pin_lines.items() if fnmatch.fnmatch(p, g) for rx in rxs]
@@ -465,6 +474,13 @@ def autoresolve_tree(rb, cat, tree, conflicts, theirs, base=None, ours=None):
         if p in bm and (p not in th) != (p not in om):
             mod = om if p in om else th
             noise = noise_only(mod, p)
+            if not noise and p not in th and p in om and any(fnmatch.fnmatch(p, g) for g in rb.keep_tests):
+                # Upstream pruned a test Prairie had changed: keep Prairie's test.
+                if tm.get(p) != om[p]:
+                    subprocess.run(["git", "update-index", "--add", "--cacheinfo", f"{om[p][0]},{om[p][1]},{p}"],
+                                   env=env, check=True)
+                stats.setdefault("kept_prairie_tests", []).append(p)
+                continue
             if noise or p not in th:
                 # The delete wins: Prairie only rebranded it, or upstream removed/moved
                 # the file (Prairie's edits are listed for review in the PR).
@@ -500,6 +516,47 @@ def autoresolve_tree(rb, cat, tree, conflicts, theirs, base=None, ours=None):
     return newtree, left, stats
 
 
+def split_renames(rb, bp, ours):
+    """{old: new} for files Prairie moved to a new path and then replaced with a new file at the
+    old path. Ort has no break detection, so it would merge upstream's edits of the old file into
+    Prairie's new file and leave the moved copy without them."""
+    bm, om = tree_map(bp), tree_map(ours)
+    found = dict(rb.renames)
+    out = git("diff", "-B", "-M", "--diff-filter=CR", "--name-status", "-z", bp, ours).stdout.decode().split("\0")
+    i = 0
+    while i + 2 < len(out):
+        st, src, dst = out[i:i + 3]
+        i += 3
+        if st[:1] in "CR" and src in om:
+            found.setdefault(src, dst)
+    return {s: d for s, d in found.items() if s in bm and d not in bm and d in om}
+
+
+def move_paths(commit, moves, msg, parent=None):
+    """A commit with commit's tree but each moved file at its new path (skipped if that path is taken)."""
+    import tempfile
+    tm = tree_map(commit)
+    idx = tempfile.mktemp(prefix="prairie-sync-mv-")
+    env = dict(os.environ, GIT_INDEX_FILE=idx)
+    subprocess.run(["git", "read-tree", commit], env=env, check=True)
+    for s, d in moves.items():
+        if s in tm and d not in tm:
+            subprocess.run(["git", "update-index", "--force-remove", s], env=env, check=True)
+            subprocess.run(["git", "update-index", "--add", "--cacheinfo", f"{tm[s][0]},{tm[s][1]},{d}"], env=env, check=True)
+    tree = subprocess.run(["git", "write-tree"], env=env, capture_output=True, check=True).stdout.decode().strip()
+    os.unlink(idx)
+    return git("commit-tree", tree, *(["-p", parent] if parent else []), input=msg.encode()).stdout.decode().strip()
+
+
+def removed_tests(rb, ours, tree):
+    """Test files in ours that the merged tree drops while their directory keeps code: the
+    package loses coverage (Prairie gates it per package)."""
+    om, tm = tree_map(ours), tree_map(tree)
+    code_dirs = {os.path.dirname(p) for p in tm if not any(fnmatch.fnmatch(p, g) for g in rb.keep_tests)}
+    return sorted(p for p in om if p not in tm and any(fnmatch.fnmatch(p, g) for g in rb.keep_tests)
+                  and os.path.dirname(p) in code_dirs)
+
+
 def cmd_merge(a):
     rb = Rebrander(a.rules)
     rb.map_go_module(a.ours, a.upstream)
@@ -512,6 +569,14 @@ def cmd_merge(a):
     ot = tree_map(ours)
     bp = rebranded_commit(rb, cat, base, "refs/prairie-sync/base", f"rebrand({base})", ours_tree=ot)
     upp = rebranded_commit(rb, cat, up, "refs/prairie-sync/upstream", f"rebrand({up})", parent=bp, ours_tree=ot)
+    moves = split_renames(rb, bp, ours)
+    if moves:
+        # Move the files in base and upstream too, so upstream's edits land in Prairie's moved copy.
+        bp = move_paths(bp, moves, f"rebrand({base}) with Prairie's moves")
+        upp = move_paths(upp, moves, f"rebrand({up}) with Prairie's moves", parent=bp)
+        # The diff3 labels and the guide's `git diff refs/prairie-sync/...` must see the moved trees.
+        git("update-ref", "refs/prairie-sync/base", bp)
+        git("update-ref", "refs/prairie-sync/upstream", upp)
     p = git("-c", "merge.conflictStyle=diff3", "merge-tree", "--write-tree", "--name-only", "--no-messages",
             f"--merge-base={bp}", ours, upp, check=False)
     if p.returncode not in (0, 1):
@@ -525,7 +590,8 @@ def cmd_merge(a):
            f"Prairie-Server/.github upstream-sync/prairie_sync.py (base=rebrand(merge-base), theirs=rebrand(upstream)).\n"
            + "".join(f"\n{t}" for t in a.trailer))
     summary = {"autoresolved": auto, "base": base, "ours": ours, "upstream": up, "upstream_commits": int(n),
-               "rebranded_base": bp, "rebranded_upstream": upp, "tree": tree, "conflicts": conflicts}
+               "rebranded_base": bp, "rebranded_upstream": upp, "tree": tree, "conflicts": conflicts,
+               "followed_renames": moves, "tests_removed": removed_tests(rb, ours, tree)}
     if not conflicts:
         c = git("commit-tree", tree, "-p", ours, "-p", up, input=msg.encode()).stdout.decode().strip()
         git("update-ref", f"refs/heads/{a.branch}", c)
@@ -581,7 +647,9 @@ LOOSE_RE = {e: rs + [re.compile(r"\b(?:let|var|val|const)\s+([A-Za-z_]\w*)"),
                      re.compile(r"\b([A-Za-z_]\w*)\??\s*:\s*[A-Za-z_(\[{@'\"]")]
             for e, rs in DECL_RE.items()}
 for _e in (".ts", ".tsx"):   # TS method definitions `name(args) {` / `name(args): T` (not calls)
-    LOOSE_RE[_e] = LOOSE_RE[_e] + [re.compile(r"^\s+(?:async\s+)?([A-Za-z_]\w*)\??\s*\([^)]*\)\s*[:{]", re.M)]
+    LOOSE_RE[_e] = LOOSE_RE[_e] + [re.compile(r"^\s+(?:async\s+)?([A-Za-z_]\w*)\??\s*\([^)]*\)\s*[:{]", re.M),
+                                   # module-private declarations (DECL_RE[".ts"] only sees exports)
+                                   re.compile(r"\b(?:interface|type|class|enum)\s+([A-Za-z_$][\w$]*)")]
 LOOSE_RE[".go"] = LOOSE_RE[".go"] + [
     re.compile(r"(?:^|[\s(,])([A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*\s*:=", re.M),        # x := / x, y :=
     re.compile(r",\s*([A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*\s*:="),
