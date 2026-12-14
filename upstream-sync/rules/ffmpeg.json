@@ -1,0 +1,38 @@
+{
+  "pre": [],
+  "protect": [
+    "Silo Contributors",
+    "Silo Media,? L\\.?L\\.?C\\.?"
+  ],
+  "content": [
+    [
+      "github\\.com/Silo-Server/silo-",
+      "github.com/Prairie-Server/prairie-"
+    ],
+    [
+      "SILO",
+      "PRAIRIE"
+    ],
+    [
+      "Silo",
+      "Prairie"
+    ],
+    [
+      "silo",
+      "prairie"
+    ]
+  ],
+  "path_keep": [],
+  "skip_content": [],
+  "format": [],
+  "ours": [
+    ".github/ISSUE_TEMPLATE/*",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    "CONTRIBUTING.md",
+    "README.md",
+    "TRADEMARK.md"
+  ],
+  "regen": [],
+  "drop": [],
+  "regen_cmds": []
+}
