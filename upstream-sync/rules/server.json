@@ -87,6 +87,7 @@
     "silo_plugin_access",
     "silo-art",
     "silo_rename_content_id",
+    "silo_rename_content_ids",
     "m.silo_user_id",
     "silo.test.resident",
     "silo.mdblist",
