@@ -44,7 +44,8 @@
     "CONTRIBUTING.md",
     "README.md",
     "TRADEMARK.md",
-    "manifest.json"
+    "manifest.json",
+    "releases/*"
   ],
   "regen": [
     "*.pb.go",
