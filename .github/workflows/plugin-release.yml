@@ -1,0 +1,216 @@
+name: Plugin release
+
+# Builds, signs and publishes a Prairie plugin release, then tells the plugin
+# catalog about it. Plugin repositories call this from a v* tag push:
+#
+#   jobs:
+#     release:
+#       permissions:
+#         contents: write
+#         id-token: write
+#         attestations: write
+#       uses: Prairie-Server/.github/.github/workflows/plugin-release.yml@main
+#       secrets:
+#         dispatch_token: ${{ secrets.PRAIRIE_PLUGINS_DISPATCH_TOKEN }}
+#
+# Prairie servers accept a first-party plugin only when its signature names this
+# exact file at refs/heads/main. Renaming or moving it, or calling it at another
+# ref, makes every later release fail to install. The trust policy is in
+# prairie-server's docs/architecture/plugin-trust.md.
+on:
+  workflow_call:
+    secrets:
+      dispatch_token:
+        description: Token that may send repository_dispatch to prairie-server/prairie-plugins. Without it the catalog is not notified.
+        required: false
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag, commit and manifest
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+
+          [[ "$EVENT_NAME" == push && "$REF" == "refs/tags/$TAG" ]] ||
+            fail "Plugin releases run only from a tag push."
+
+          num='(0|[1-9][0-9]*)'
+          pre='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          [[ "$TAG" =~ ^v${num}\.${num}\.${num}(-${pre}(\.${pre})*)?$ ]] ||
+            fail "The tag must be v<major>.<minor>.<patch>, with an optional -prerelease suffix."
+
+          version="${TAG#v}"
+          manifest_version="$(jq -er '.version' manifest.json)" || fail "manifest.json has no version."
+          [[ "$manifest_version" == "$version" ]] ||
+            fail "manifest.json says $manifest_version but the tag says $version."
+
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main ||
+            fail "The tagged commit is not on main."
+
+          # A published version never changes: servers and the catalog record its
+          # digests. Only a 404 means the release does not exist yet.
+          status="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$TAG")"
+          case "$status" in
+            404) ;;
+            200) fail "Release $TAG already exists. Publish a new version instead." ;;
+            *) fail "Could not check for an existing release (HTTP $status)." ;;
+          esac
+
+          prerelease=false
+          [[ "$version" != *-* ]] || prerelease=true
+          {
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+  # Compiles the plugin's code, so it gets no write access and no signing token.
+  build:
+    name: Build
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+          check-latest: true
+          cache: false
+
+      - name: Reject local module replacements
+        run: |
+          if go mod edit -json | jq -e '[.Replace[]? | select((.New.Version // "") == "")] | length > 0' > /dev/null; then
+            echo "::error::go.mod replaces a module with a local path."
+            exit 1
+          fi
+
+      - name: Build every platform
+        env:
+          CGO_ENABLED: "0"
+          GOWORK: "off"
+          GOPRIVATE: github.com/prairie-server/*
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          mkdir dist
+          for target in linux/amd64 linux/arm64 darwin/arm64 freebsd/amd64 freebsd/arm64; do
+            os="${target%/*}" arch="${target#*/}"
+            echo "Building $target"
+            GOOS="$os" GOARCH="$arch" go build -trimpath \
+              -ldflags="-s -w -X main.version=${VERSION}" \
+              -o "dist/plugin-${os}-${arch}" .
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plugin-binaries
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Holds the signing identity and write access. It never checks out or runs the
+  # plugin's code.
+  publish:
+    name: Sign and publish
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plugin-binaries
+          path: dist
+
+      - name: Write checksums
+        working-directory: dist
+        run: |
+          expected="plugin-darwin-arm64 plugin-freebsd-amd64 plugin-freebsd-arm64 plugin-linux-amd64 plugin-linux-arm64"
+          actual="$(find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort | paste -sd ' ' -)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::Unexpected build output: $actual"
+            exit 1
+          fi
+          sha256sum plugin-* > ../checksums.txt
+          cat ../checksums.txt
+
+      # One attestation covers every binary, so one bundle verifies them all.
+      - name: Sign the binaries
+        id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/plugin-*
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # Servers read a single bundle of at most 256 KiB.
+          jq -es 'length == 1' "$BUNDLE" > /dev/null || { echo "::error::Expected one signature bundle."; exit 1; }
+          (( $(stat -c %s "$BUNDLE") <= 262144 )) || { echo "::error::The signature bundle is over 256 KiB."; exit 1; }
+          cp "$BUNDLE" plugin.sigstore.json
+
+          args=(--verify-tag --title "$TAG" --generate-notes)
+          [[ "$PRERELEASE" != true ]] || args+=(--prerelease)
+          gh release create "$TAG" "${args[@]}" dist/plugin-* checksums.txt plugin.sigstore.json
+
+  # Separate from publish so a failed notification can be re-run on its own.
+  notify:
+    name: Notify the catalog
+    needs: [verify, publish]
+    if: needs.verify.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Send plugin_release_published
+        env:
+          GH_TOKEN: ${{ secrets.dispatch_token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::No dispatch token, so the catalog was not notified. Run Update Catalog in prairie-plugins for $REPO $TAG."
+            exit 0
+          fi
+          jq -n --arg repo "$REPO" --arg tag "$TAG" \
+            '{event_type: "plugin_release_published", client_payload: {repo: $repo, tag: $tag}}' |
+            gh api --method POST repos/prairie-server/prairie-plugins/dispatches --input -
