@@ -32,6 +32,9 @@ tend_pr() {   # <pr>
   git fetch --quiet origin "$head"
   git checkout --quiet -B "$head" "origin/$head"
 
+  merged_up=$(git merge-base HEAD "$up_head")
+  export SYNC_TOOL_DIR="$TOOL_DIR" SYNC_UPSTREAM="$merged_up"   # for the rules' regen commands
+
   # Regenerate generated files.
   mapfile -t cmds < <(rules_get "$rules" regen_cmds)
   if [ ${#cmds[@]} -gt 0 ]; then
@@ -51,7 +54,6 @@ tend_pr() {   # <pr>
   fi
 
   # Audit and refresh the sticky comment.
-  merged_up=$(git merge-base HEAD "$up_head")
   local rc=0
   python3 "$SYNC_PY" --rules "$rules" --ours origin/main --upstream "$merged_up" \
     audit --result HEAD > "$tmp/audit.json" || rc=$?

@@ -126,10 +126,11 @@ The audit reports:
 | new Silo tokens | rebrand them, or add them to `protect_tokens` if deliberate |
 | **dropped by resolution** | lines both Prairie and upstream had (modulo brand words) that the result lost. A clean merge keeps them, so a resolution deleted code neither side removed. Restore them. |
 | **coverage gaps** | new upstream files inside the rules' `coverage_gate` scope (apple `Networking/`, android `commonMain`) that no gated test names. Add the test to the gated list (apple: `unit-tests.yml`) or exclude the file in the coverage script before CI's coverage gate fails. |
+| **environment reads past the alias** | server code reading a `PRAIRIE_`/`SILO_` setting with `os.Getenv` or `os.LookupEnv` instead of `internal/envutil`. The rebrand renames upstream's setting, so an existing `SILO_` spelling in someone's `.env` silently stops working. Use `envutil`; also when passing the reader on (`tuning.Parse(envutil.Getenv)`). |
 | Prairie files on changed upstream | Prairie-only files (tests, hosts) that use types declared in files upstream changed. No conflict, but they can break or test stale behaviour. Review, not an error. |
 
-The two compile-break checks stop the push unless `--force`. They're grep-level, with no
-compiler. They catch what took several CI rounds in past syncs (duplicate fields from both sides,
+The two compile-break checks and the environment check stop the push unless `--force`. They're
+grep-level, with no compiler. They catch what took several CI rounds in past syncs (duplicate fields from both sides,
 removed design-system types, helpers renamed on one side only), but they won't catch everything.
 Then `finish.sh` pushes, opens the PR and posts the audit as a sticky comment.
 
@@ -215,6 +216,17 @@ skips it and leaves the rebuild to CI. The SDK's protobuf regen uses `buf genera
 neither `make` nor `protoc`. `finish_checks` are the
 commands `finish.sh` runs before pushing; mirror the repo's CI lint/typecheck jobs, and start each
 with a tool check that exits 125 (skip) when the tool isn't installed.
+
+Regen commands get `SYNC_TOOL_DIR` (this directory) and `SYNC_UPSTREAM` (the merged upstream
+commit). The server uses both to run `resign-appkey-vectors.sh`: the app-key test vectors sign the
+protocol name, so rebranding it breaks every signature, and the script signs them again with the
+published test seeds. If it stops on a value it can't explain, upstream added a new kind of vector:
+teach `resign-appkey-vectors/main.go` about it. Don't edit signatures or loosen the tests.
+
+`env_alias` drives the environment check: `prefixes` (the brands' setting prefixes), `exclude`
+(globs not checked) and `allow` (`[[path glob, regex], ...]`, matched against the line, for reads
+that are right as they are). A name the check can't resolve, such as a struct field or parameter,
+is reported; allow it only after checking that no branded name reaches it.
 
 `renames` (`{"old/path": "new/path"}`) adds Prairie moves that git's rename detection misses.
 `keep_deleted_tests` (globs) names the test files Prairie keeps when upstream deletes them; the
