@@ -76,8 +76,14 @@ if [ "$checks" = 1 ]; then
   ran=()
   for c in "${cmds[@]}"; do
     echo "regen: $c" >&2
-    if bash -c "$c" >/dev/null 2>"$gd/prairie-sync-regen.log"; then ran+=("$c")
-    else echo "  failed (skipped; see $gd/prairie-sync-regen.log)" >&2; tail -5 "$gd/prairie-sync-regen.log" >&2; fi
+    # Generated files taken from upstream are rebranded, not rebuilt (protobuf descriptors break),
+    # so a failed regen blocks the push like a failed check; exit 125 means the tool isn't here.
+    rrc=0; bash -c "$c" >/dev/null 2>"$gd/prairie-sync-regen.log" || rrc=$?
+    case $rrc in
+      0) ran+=("$c") ;;
+      125) echo "  skipped (tools not installed; CI regenerates)" >&2 ;;
+      *) echo "  FAILED (see $gd/prairie-sync-regen.log):" >&2; tail -5 "$gd/prairie-sync-regen.log" >&2; failed_checks+=("regen: $c") ;;
+    esac
   done
   if [ -n "$(git status --porcelain)" ]; then
     git add -A

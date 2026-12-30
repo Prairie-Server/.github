@@ -56,13 +56,18 @@ The tool rebrands the merge-base and upstream with the repo's rules, merges agai
 `main`, and auto-resolves every hunk where one side only changed brand words, whitespace,
 formatting or imports, and keeps the higher version where both sides only bumped a version
 field (plugin `manifest.json`, `"version"`/`versionName` lines; dependency pins are left to you).
+It also takes "edge inserts": one side kept the base block intact and only added lines above or
+below it while the other rewrote it, so the result is the additions wrapped around the rewrite
+(the AGENTS.md paragraph upstream adds above a section Prairie rewrote). A deletion next to an
+addition, or an addition the rewrite already has, still goes to you.
 What's left is real overlap, usually 5–10% of the naive conflict count.
 
 `sync.sh` also does these before and during the merge:
 
 - **Stale worktree.** If `~/prairie-sync/prairie-<repo>-sync` exists from an earlier run, it is
   removed when its sync already landed (no `MERGE_HEAD`, clean, HEAD on `origin/main`), and moved
-  aside to `…-sync.stale-<time>` otherwise. A worktree with an unfinished merge stops the run:
+  aside to `…-sync.stale-<time>` when it landed but holds only untracked files, or is no longer a
+  git worktree. A worktree with an unfinished merge stops the run:
   finish or remove it yourself.
 - **Silo module deps.** For each `github.com/Silo-Server/silo-*` module upstream's `go.mod`
   requires (e.g. the plugin SDK), it checks that the matching `prairie-*` fork's `main` already
@@ -202,7 +207,12 @@ python3 prairie_sync.py --rules rules/<repo>.json learn       # per-token kept/r
 ```
 
 Rules files also carry `regen_cmds`, the shell commands the automation runs on a sync PR branch
-to rebuild generated files. Keep them in step with the repo's Makefile. `finish_checks` are the
+to rebuild generated files. Keep them in step with the repo's Makefile. `finish.sh` runs them too,
+and a failing one blocks the push: generated files merged from upstream are only rebranded, and a
+rebranded `.pb.go` panics at init because its raw descriptor's lengths no longer match. A regen
+command that needs a tool the host may lack (`make`) starts with a check that exits 125, which
+skips it and leaves the rebuild to CI. The SDK's protobuf regen uses `buf generate`, which needs
+neither `make` nor `protoc`. `finish_checks` are the
 commands `finish.sh` runs before pushing; mirror the repo's CI lint/typecheck jobs, and start each
 with a tool check that exits 125 (skip) when the tool isn't installed.
 
