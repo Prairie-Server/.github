@@ -207,7 +207,12 @@ python3 prairie_sync.py --rules rules/<repo>.json learn       # per-token kept/r
 ```
 
 Rules files also carry `regen_cmds`, the shell commands the automation runs on a sync PR branch
-to rebuild generated files. Keep them in step with the repo's Makefile. `finish_checks` are the
+to rebuild generated files. Keep them in step with the repo's Makefile. `finish.sh` runs them too,
+and a failing one blocks the push: generated files merged from upstream are only rebranded, and a
+rebranded `.pb.go` panics at init because its raw descriptor's lengths no longer match. A regen
+command that needs a tool the host may lack (`make`) starts with a check that exits 125, which
+skips it and leaves the rebuild to CI. The SDK's protobuf regen uses `buf generate`, which needs
+neither `make` nor `protoc`. `finish_checks` are the
 commands `finish.sh` runs before pushing; mirror the repo's CI lint/typecheck jobs, and start each
 with a tool check that exits 125 (skip) when the tool isn't installed.
 
