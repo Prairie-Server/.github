@@ -433,6 +433,51 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class EnvBypasses(unittest.TestCase):
+    CFG = {"prefixes": ["PRAIRIE_", "SILO_"], "exclude": ["internal/envutil/*"]}
+
+    def lines(self, body, extra=None, **cfg):
+        t, cat = tree({"cmd/a/main.go": body, **(extra or {})})
+        got = ps.env_bypasses(cat, {**self.CFG, **cfg}, t)
+        self.assertLessEqual(set(got), {"cmd/a/main.go"})
+        return [int(x.split(":")[0]) for x in got.get("cmd/a/main.go", [])]
+
+    def test_no_rule_no_check(self):
+        t, cat = tree({"a.go": 'os.Getenv("SILO_X")'})
+        self.assertEqual({}, ps.env_bypasses(cat, None, t))
+
+    def test_branded_literals_are_reported(self):
+        self.assertEqual([1, 3], self.lines('os.Getenv("PRAIRIE_X")\nos.Getenv("PORT")\nos.LookupEnv("SILO_Y")\n'))
+
+    def test_constants_resolve_in_their_package(self):
+        extra = {"cmd/a/names.go": 'const (\n\tenvBucket = "PRAIRIE_BUCKET"\n\tenvPort string = "PORT"\n)\n',
+                 "internal/cfg/n.go": 'const KeyVar = "PRAIRIE_KEY"\nconst Mode = "MODE"\n'}
+        self.assertEqual([1, 3], self.lines(
+            "os.Getenv(envBucket)\nos.Getenv(envPort)\nos.Getenv(cfg.KeyVar)\nos.Getenv(cfg.Mode)\n", extra))
+
+    def test_unresolved_names_are_reported(self):
+        self.assertEqual([1, 2, 3], self.lines(
+            "os.Getenv(v.name)\nos.Getenv(param)\nos.Getenv(strings.TrimSpace(x))\n"))
+
+    def test_the_reader_passed_as_a_value_is_reported(self):
+        self.assertEqual([1, 2, 4], self.lines(
+            'tuning.Parse(os.Getenv)\nLookupSecret(os.Getenv, name)\nLookupSecret(os.Getenv, "DATABASE_URL")\n'
+            'LookupSecret(os.Getenv, "PRAIRIE_KEY")\n'))
+
+    def test_comments_tests_and_excluded_paths_are_ignored(self):
+        bad = 'os.Getenv("PRAIRIE_X")\n'
+        self.assertEqual([4], self.lines("// os.Getenv(x)\n/* os.Getenv(y)\n*/\n" + bad,
+                                         {"cmd/a/main_test.go": bad, "internal/envutil/env.go": bad}))
+
+    def test_a_url_in_a_string_is_not_a_comment(self):
+        self.assertEqual([1], self.lines('get("http://x", os.Getenv("PRAIRIE_X"))\n'))
+
+    def test_allow_matches_path_and_line(self):
+        body = 'os.Getenv("PRAIRIE_X")\nos.Getenv("PRAIRIE_Y")\n'
+        self.assertEqual([2], self.lines(body, allow=[["cmd/a/*", "PRAIRIE_X"]]))
+        self.assertEqual([1, 2], self.lines(body, allow=[["cmd/b/*", "PRAIRIE_X"]]))
+
+
 class TsPrivateDecls(unittest.TestCase):
     def test_module_private_ts_declarations_are_not_dangling(self):
         ours, cat = tree({"web/a.ts": "export interface ServerReading { x: number }\n"})

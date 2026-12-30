@@ -85,6 +85,8 @@ class Rebrander:
         self.pin_lines = {g: [re.compile(p.encode()) for p in ps] for g, ps in r.get("pin_lines", {}).items()}
         # Coverage-gated scope: new upstream files there need a test the gated CI job runs.
         self.coverage_gate = r.get("coverage_gate")
+        # The package that makes the two brands' spellings of a setting one name (server envutil).
+        self.env_alias = r.get("env_alias")
         # {old path: new path}: files Prairie moved where git's rename detection can't see it.
         # Split renames (old content moved to a new file, a new file written at the old path)
         # are found on their own; list others here.
@@ -891,6 +893,71 @@ def coverage_gaps(cat, gate, res_t, added):
     return out
 
 
+GO_STRING_OR_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\\n])*"|`[^`]*`|//[^\n]*|/\*.*?\*/', re.S)
+GO_STRING_CONST_RE = re.compile(r'^[ \t]*(?:(?:const|var)[ \t]+)?(\w+)(?:[ \t]+string)?[ \t]*:?=[ \t]*"([^"\n]*)"', re.M)
+GO_ENV_READ_RE = re.compile(r"\bos\.(?:Getenv|LookupEnv)\b")
+
+
+def _go_code(text):
+    """Go source with its comments blanked and its line numbers kept."""
+    return GO_STRING_OR_COMMENT_RE.sub(
+        lambda m: m[0] if m[0][0] in "\"`" else "\n" * m[0].count("\n"), text)
+
+
+def env_bypasses(cat, cfg, res_t):
+    """Go code that reads a branded setting with os.Getenv/os.LookupEnv, past the alias package.
+
+    The alias package makes SILO_X and PRAIRIE_X one setting. The rebrand turns upstream's direct
+    read of SILO_X into one of PRAIRIE_X, so an existing SILO_X in someone's .env stops working and
+    nothing fails. cfg (rules "env_alias"):
+      prefixes  the brands' prefixes
+      exclude   path globs not checked (the alias package itself, benches, test helpers)
+      allow     [[path glob, regex]]: reads that are right as they are; the regex matches the line
+    A name is a literal, or a constant looked up in its package. A name this can't resolve (a
+    parameter, a struct field), and the function passed as a value, are reported too: a branded
+    name reaches them out of sight. Returns {path: ["line: code"]}."""
+    if not cfg:
+        return {}
+    prefixes = tuple(cfg["prefixes"])
+    src = {p: _go_code(_text(cat, o) or "") for p, (m, o) in res_t.items()
+           if m != "160000" and p.endswith(".go") and not p.endswith("_test.go")
+           and not any(fnmatch.fnmatch(p, g) for g in cfg.get("exclude", []))}
+    consts = {}   # (directory, name) -> the strings it is given
+    by_pkg = {}   # (last directory element, name) -> the same, for pkg.Name
+    for p, text in src.items():
+        d = os.path.dirname(p)
+        for name, value in GO_STRING_CONST_RE.findall(text):
+            consts.setdefault((d, name), set()).add(value)
+            by_pkg.setdefault((os.path.basename(d), name), set()).add(value)
+    branded = lambda values: any(v.startswith(prefixes) for v in values)
+
+    def bypasses(p, rest):
+        value = re.match(r'\s*,\s*"([^"]*)"', rest)
+        if value:   # LookupSecret(os.Getenv, "DATABASE_URL")
+            return branded([value[1]])
+        call = re.match(r'\s*\(\s*(?:"([^"]*)"|(?:(\w+)\.)?(\w+)\s*,?\s*\))', rest)
+        if not call:
+            return True
+        literal, pkg, name = call.groups()
+        if literal is not None:
+            return branded([literal])
+        found = by_pkg.get((pkg, name)) if pkg else consts.get((os.path.dirname(p), name))
+        return not found or branded(found)
+
+    out = {}
+    for p, text in sorted(src.items()):
+        lines = text.split("\n")
+        for m in GO_ENV_READ_RE.finditer(text):
+            n = text.count("\n", 0, m.start())
+            line = lines[n].strip()
+            if not bypasses(p, text[m.end():m.end() + 300]):
+                continue
+            if any(fnmatch.fnmatch(p, g) and re.search(rx, line) for g, rx in cfg.get("allow", [])):
+                continue
+            out.setdefault(p, []).append(f"{n + 1}: {line}")
+    return out
+
+
 TEST_PATH_RE = re.compile(r"(?:^|/)(?:tests?|Tests|\w*Tests|commonTest|androidTest|androidUnitTest|jvmTest|"
                           r"iosTest|__tests__)/|_test\.go$|Tests?\.(?:swift|kt)$|\.(?:test|spec)\.tsx?$")
 TYPE_RE = {".go": DECL_RE[".go"][1], ".swift": DECL_RE[".swift"][0], ".kt": DECL_RE[".kt"][0],
@@ -981,12 +1048,13 @@ def cmd_audit(a):
     # 7. New upstream files in a coverage-gated scope that no gated test exercises.
     added = [x for x in git("diff", "-z", "--name-only", "--no-renames", "--diff-filter=A", ours, res).stdout.decode().split("\0") if x]
     report["coverage_gaps"] = coverage_gaps(cat, rb.coverage_gate, rt, added)
+    report["env_bypasses"] = env_bypasses(cat, rb.env_alias, rt)
     # 8. Prairie-only files built on types upstream just changed (review, not an error).
     report["prairie_files_on_changed_upstream"] = prairie_dependents(cat, tree_map(bp), ot, ut, skip)
     print(json.dumps(report, indent=2))
     bad = bool(report["markers"]) or (a.strict and any(report.get(k) for k in
           ("lost_prairie_lines", "silo_tokens", "dangling_symbols", "duplicate_decls",
-           "evil_merge_lines", "coverage_gaps")))
+           "evil_merge_lines", "coverage_gaps", "env_bypasses")))
     sys.exit(1 if bad else 0)
 
 
@@ -1045,9 +1113,10 @@ def cmd_render(a):
         w(f"| files with Prairie lines no longer present | {len(lost)} |")
         w(f"| Silo tokens added by the sync | {len(toks)} |")
         ev, cg = d.get("evil_merge_lines", {}), d.get("coverage_gaps", {})
-        dep = d.get("prairie_files_on_changed_upstream", {})
+        dep, env = d.get("prairie_files_on_changed_upstream", {}), d.get("env_bypasses", {})
         w(f"| lines both sides kept that the resolution dropped | {'⚠️ ' if ev else ''}{len(ev)} |")
         w(f"| new files in a coverage-gated scope no gated test names | {'⚠️ ' if cg else ''}{len(cg)} |")
+        w(f"| files reading the environment past the alias package | {'⚠️ ' if env else ''}{len(env)} |")
         w(f"| Prairie-only files using types upstream changed (review) | {len(dep)} |\n")
         if mk:
             w("**Conflict markers**" + lst(mk))
@@ -1074,6 +1143,11 @@ def cmd_render(a):
             w("\n**Untested in the coverage gate.** Add a test to the gated list, or exclude the file in the coverage script:\n")
             for p_, ns in cg.items():
                 w(f"- `{p_}`" + (" (declares " + ", ".join(f"`{n}`" for n in ns) + ")" if ns else ""))
+        if env:
+            w("\n**Reads the environment past the alias package.** The other brand's spelling of these settings is "
+              "ignored. Use the alias package's reader, or allow the read in the rules' `env_alias`:\n")
+            for p_, ls in env.items():
+                w(f"- `{p_}`: " + ", ".join(f"`{x}`" for x in ls[:5]))
         if dep:
             w("\n**Prairie-only files built on types upstream changed.** No conflict, but check they still hold:\n")
             for p_, ups in dep.items():

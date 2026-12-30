@@ -54,8 +54,15 @@ if [ -f "$gd/MERGE_HEAD" ]; then
   git commit --quiet -F "$msgfile"; rm -f "$msgfile"
   echo "committed merge $(git rev-parse --short HEAD)"
 fi
-merge=$(git log --merges -1 --format=%H)
+# The newest merge whose second parent isn't already in main: a later merge of main into the sync
+# branch must not be mistaken for the upstream merge.
+merge=
+for m in $(git log --merges --first-parent -20 --format=%H); do
+  if ! git merge-base --is-ancestor "$m^2" origin/main; then merge=$m; break; fi
+done
+[ -n "$merge" ] || merge=$(git log --merges -1 --format=%H)
 up=$(git rev-parse "$merge^2")
+export SYNC_TOOL_DIR="$TOOL_DIR" SYNC_UPSTREAM="$up"   # for the rules' regen commands
 
 # 2b. pin bumps, regenerated files, CI checks
 failed_checks=()
@@ -118,9 +125,11 @@ print(f"markers: {len(d['markers'])}   dangling symbols: {len(d.get('dangling_sy
       f"{len(d['lost_prairie_lines'])}   new Silo tokens: {len(d['silo_tokens'])}")
 print(f"dropped by resolution: {len(d.get('evil_merge_lines', {}))}   coverage gaps: "
       f"{len(d.get('coverage_gaps', {}))}   Prairie files on changed upstream: "
-      f"{len(d.get('prairie_files_on_changed_upstream', {}))}")
+      f"{len(d.get('prairie_files_on_changed_upstream', {}))}   env reads past the alias: "
+      f"{len(d.get('env_bypasses', {}))}")
 for k, title in (("dangling_symbols", "used but declared nowhere"), ("duplicate_decls", "declared twice"),
-                 ("evil_merge_lines", "dropped by resolution"), ("coverage_gaps", "not in coverage-gated tests")):
+                 ("evil_merge_lines", "dropped by resolution"), ("coverage_gaps", "not in coverage-gated tests"),
+                 ("env_bypasses", "reads the environment past the alias package")):
     for n, locs in list(d.get(k, {}).items())[:40]:
         print(f"  {title}: {n}  {', '.join(locs[:2])}")
 PY
@@ -138,10 +147,10 @@ fi
 gone=$(grep -hoE '[A-Za-z0-9_./-]+\.(sh|py|mjs|js|rb|ps1)\b' .github/workflows/*.y*ml 2>/dev/null | sed 's#^\./##' | sort -u |
   while read -r p; do git cat-file -e "origin/main:$p" 2>/dev/null && ! git cat-file -e "HEAD:$p" 2>/dev/null && echo "$p"; done || true)
 [ -z "$gone" ] || echo "workflows still call files this merge deleted:"$'\n'"$gone"
-breaks=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print(len(d.get("dangling_symbols",{}))+len(d.get("duplicate_decls",{})))' "$audit")
+breaks=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print(len(d.get("dangling_symbols",{}))+len(d.get("duplicate_decls",{}))+len(d.get("env_bypasses",{})))' "$audit")
 [ ${#failed_checks[@]} = 0 ] || { echo "failed checks:"; printf '  %s\n' "${failed_checks[@]}"; }
 if [ "$push" = 1 ] && [ "$force" = 0 ] && { [ "$breaks" != 0 ] || [ "$inv" != 0 ] || [ -n "$gone" ] || [ ${#failed_checks[@]} != 0 ]; }; then
-  die "fix the likely compile breaks / invariants / deleted workflow scripts / failed checks above, commit, and rerun (or --force if they are false positives)"
+  die "fix the likely compile breaks / environment reads / invariants / deleted workflow scripts / failed checks above, commit, and rerun (or --force if they are false positives)"
 fi
 [ "$push" = 1 ] || { echo "not pushing (--no-push)"; exit 0; }
 
