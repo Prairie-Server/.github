@@ -14,8 +14,10 @@ pending=0
 for run in $runs; do
   while IFS=$'\t' read -r id name status concl; do
     [ "$status" = completed ] || { pending=$((pending + 1)); continue; }
-    [ "$concl" = failure ] || continue
-    echo; echo "=== $name (job $id)"
+    # gh pr checks shows cancelled/timed-out jobs as "fail" too (e.g. no macOS runner picked the
+    # job up); skipping them printed nothing for a red PR.
+    case $concl in failure|cancelled|timed_out|startup_failure) ;; *) continue ;; esac
+    echo; echo "=== $name (job $id, $concl)"
     # Newer gh refuses (silently, with 2>/dev/null) to print logs that carry
     # terminal escapes; allow them and strip the colour codes here.
     gh api --allow-escape-sequences "repos/$repo/actions/jobs/$id/logs" 2>/dev/null \

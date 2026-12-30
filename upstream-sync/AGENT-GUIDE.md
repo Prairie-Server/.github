@@ -56,6 +56,10 @@ The tool rebrands the merge-base and upstream with the repo's rules, merges agai
 `main`, and auto-resolves every hunk where one side only changed brand words, whitespace,
 formatting or imports, and keeps the higher version where both sides only bumped a version
 field (plugin `manifest.json`, `"version"`/`versionName` lines; dependency pins are left to you).
+It also takes "edge inserts": one side kept the base block intact and only added lines above or
+below it while the other rewrote it, so the result is the additions wrapped around the rewrite
+(the AGENTS.md paragraph upstream adds above a section Prairie rewrote). A deletion next to an
+addition, or an addition the rewrite already has, still goes to you.
 What's left is real overlap, usually 5–10% of the naive conflict count.
 
 `sync.sh` also does these before and during the merge:

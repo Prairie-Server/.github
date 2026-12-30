@@ -392,10 +392,46 @@ def resolve_hunk(o, b, t):
                     seen.add(l.strip())
                     out.append(l)
             return out, "import-union"
+    edged = resolve_edge_insert(o, b, t)
+    if edged is not None:
+        return edged, "edge-insert"
     bumped = resolve_version_bump(o, b, t)
     if bumped is not None:
         return bumped, "version-max"
     return None, None
+
+
+def _edge_split(side, b):
+    """If side == prefix + b + suffix (modulo brand/whitespace per line), return (prefix, suffix)."""
+    nb = [norm([l]) for l in b]
+    ns = [norm([l]) for l in side]
+    for k in range(len(side) - len(b) + 1):
+        if ns[k:k + len(b)] == nb:
+            pre, suf = side[:k], side[k + len(b):]
+            return (pre, suf) if pre or suf else None
+    return None
+
+
+def resolve_edge_insert(o, b, t):
+    """One side kept the base intact and only added lines before/after it; the other side
+    rewrote the base. git puts both in one hunk because they touch, but the intents don't
+    overlap: wrap the rewrite in the additions. E.g. upstream adds a paragraph above an
+    AGENTS.md section Prairie rewrote. Needs a non-blank base and a non-empty rewrite (a
+    deletion next to an addition goes to a human), and skips additions the rewrite already has."""
+    if not norm(b):
+        return None
+    for keep, other in ((t, o), (o, t)):
+        if not other:
+            continue
+        split = _edge_split(keep, b)
+        if split is None:
+            continue
+        pre, suf = split
+        have = {norm([l]) for l in other}
+        if any(norm([l]) and norm([l]) in have for l in pre + suf):
+            return None
+        return pre + other + suf
+    return None
 
 
 VERSION_RE = re.compile(rb"(?<![\w.])v?\d+(?:\.\d+){1,3}(?![\w.])")
@@ -968,7 +1004,7 @@ def cmd_render(a):
         au = d.get("autoresolved", {})
         stats = (f"{au.get('files_fully_resolved', 0)} files auto-resolved (hunks: theirs {au.get('theirs', 0)}, "
                  f"ours {au.get('ours', 0)}, same {au.get('same', 0)}, superset {au.get('superset', 0)}, "
-                 f"import-union {au.get('import-union', 0)}, version-max {au.get('version-max', 0)}; delete-over-noise {au.get('delete_wins_over_noise', 0)})")
+                 f"import-union {au.get('import-union', 0)}, version-max {au.get('version-max', 0)}, edge-insert {au.get('edge-insert', 0)}; delete-over-noise {au.get('delete_wins_over_noise', 0)})")
     if a.kind == "pr":
         w(f"Rebrand-aware merge of `{up}` at `{d['upstream'][:10]}` ({d['upstream_commits']} upstream commits).\n")
         w("**Land with \"Create a merge commit\". Never squash.** The second parent is the real upstream commit; "

@@ -150,6 +150,40 @@ class VersionBump(unittest.TestCase):
         self.assertEqual((b'{\n  "version": "1.2.30",\n}\n', 0, {"version-max": 1}), (out, left, stats))
 
 
+class EdgeInsert(unittest.TestCase):
+    """One side only added lines around an intact base; the other rewrote the base."""
+
+    def lines(self, s):
+        return [l.encode() for l in s.splitlines(keepends=True)]
+
+    def resolve(self, o, b, t):
+        return ps.resolve_hunk(self.lines(o), self.lines(b), self.lines(t))
+
+    def test_upstream_paragraph_above_prairie_rewrite(self):
+        res, how = self.resolve("New text.\n", "Old text.\nMore old.\n", "Intro.\n\nOld text.\nMore old.\n")
+        self.assertEqual((b"Intro.\n\nNew text.\n", "edge-insert"), (b"".join(res), how))
+
+    def test_prairie_addition_below_upstream_rewrite(self):
+        res, how = self.resolve("x = 1\n# prairie\n", "x = 1\n", "x = 2\n")
+        self.assertEqual((b"x = 2\n# prairie\n", "edge-insert"), (b"".join(res), how))
+
+    def test_brand_words_still_match_the_base(self):
+        res, how = self.resolve("Prairie rewritten.\n", "Silo worker.\n", "Added.\nPrairie worker.\n")
+        self.assertEqual((b"Added.\nPrairie rewritten.\n", "edge-insert"), (b"".join(res), how))
+
+    def test_deletion_next_to_addition_needs_a_human(self):
+        self.assertEqual((None, None), self.resolve("", "Old.\n", "Added.\nOld.\n"))
+
+    def test_addition_already_in_the_rewrite_needs_a_human(self):
+        self.assertEqual((None, None), self.resolve("Added.\nNew.\n", "Old.\n", "Added.\nOld.\n"))
+
+    def test_both_sides_changed_the_base_needs_a_human(self):
+        self.assertEqual((None, None), self.resolve("A2.\n", "A.\n", "Added.\nA3.\n"))
+
+    def test_blank_base_needs_a_human(self):
+        self.assertEqual((None, None), self.resolve("one\n", "\n", "two\n\n"))
+
+
 class PinLines(unittest.TestCase):
     def test_go_require_line_is_pinned_from_ours(self):
         data = b"require github.com/foo/bar v1.0.0\n"
