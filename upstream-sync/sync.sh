@@ -39,10 +39,18 @@ if [ -e "$wt" ]; then
   if [ -f "$wt/.git" ] && git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then
     # A registered worktree: remove it only if its merge is finished, clean and on origin/main.
     git -C "$clone" fetch --quiet origin
-    if [ ! -f "$(git -C "$wt" rev-parse --absolute-git-dir)/MERGE_HEAD" ] && [ -z "$(git -C "$wt" status --porcelain)" ] &&
+    if [ ! -f "$(git -C "$wt" rev-parse --absolute-git-dir)/MERGE_HEAD" ] &&
+       [ -z "$(git -C "$wt" status --porcelain --untracked-files=no)" ] &&
        git -C "$clone" merge-base --is-ancestor "$(git -C "$wt" rev-parse HEAD)" origin/main; then
-      echo "removing $wt: its sync is already merged into origin/main" >&2
-      git -C "$clone" worktree remove --force "$wt"
+      if [ -z "$(git -C "$wt" status --porcelain)" ]; then
+        echo "removing $wt: its sync is already merged into origin/main" >&2
+        git -C "$clone" worktree remove --force "$wt"
+      else
+        # Merged, but stray untracked files (e.g. a half-done CI install): keep them aside, drop the worktree.
+        stale="$wt.stale-$(date +%Y%m%d-%H%M%S)"
+        echo "moving $wt to $stale: its sync is merged but it holds untracked files (check them, then delete)" >&2
+        mv "$wt" "$stale" && git -C "$clone" worktree prune
+      fi
     fi
   elif [ -z "$(find "$wt" -type f -print -quit)" ]; then
     echo "removing $wt: not a git worktree and holds no files (left by worktree remove)" >&2

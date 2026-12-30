@@ -66,7 +66,8 @@ What's left is real overlap, usually 5–10% of the naive conflict count.
 
 - **Stale worktree.** If `~/prairie-sync/prairie-<repo>-sync` exists from an earlier run, it is
   removed when its sync already landed (no `MERGE_HEAD`, clean, HEAD on `origin/main`), and moved
-  aside to `…-sync.stale-<time>` otherwise. A worktree with an unfinished merge stops the run:
+  aside to `…-sync.stale-<time>` when it landed but holds only untracked files, or is no longer a
+  git worktree. A worktree with an unfinished merge stops the run:
   finish or remove it yourself.
 - **Silo module deps.** For each `github.com/Silo-Server/silo-*` module upstream's `go.mod`
   requires (e.g. the plugin SDK), it checks that the matching `prairie-*` fork's `main` already
