@@ -148,6 +148,9 @@ for src, dst in d.get("followed_renames", {}).items():
     print(f"followed Prairie's move: {src} -> {dst} (upstream's edits land in {dst})")
 if au.get("kept_prairie_tests"):
     print(f"kept {len(au['kept_prairie_tests'])} Prairie test files upstream deleted: {', '.join(au['kept_prairie_tests'][:10])}")
+if d.get("skipped_images", {}).get("new"):
+    new = d["skipped_images"]["new"]
+    print(f"{len(new)} new upstream images not taken; add Prairie's own if merged code uses them: {', '.join(new[:10])}")
 if d.get("tests_removed"):
     print(f"{len(d['tests_removed'])} test files removed beside code that stays (coverage gate risk): "
           f"{', '.join(d['tests_removed'][:10])}")

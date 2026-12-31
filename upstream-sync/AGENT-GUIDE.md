@@ -232,6 +232,15 @@ is reported; allow it only after checking that no branded name reaches it.
 `keep_deleted_tests` (globs) names the test files Prairie keeps when upstream deletes them; the
 default covers Go, TS, Kotlin, Swift and Python test names.
 
+Images are never taken from upstream, in any repo, with no rule needed: they are Silo's artwork, and
+the rebrand would only put a Prairie name on it. `IMAGE_RE` in `prairie_sync.py` covers image files,
+whole Xcode asset sets, Android vector marks, logos and launcher icons, and startup splash files.
+Prairie's version stays, even when upstream renames or deletes it, and an image Prairie doesn't
+have is not added. The audit lists the new
+ones: when merged code uses one, look at it, then add a Prairie image at that path. Never copy one
+that shows Silo's mark, name or colours. `take_images` (globs, matched on the rebranded path) lets
+through images that carry no branding.
+
 `pin_lines` (`{"glob": ["regex", ...]}`) keeps single lines at Prairie's version: when building
 both rebranded sides, a line matching a regex is replaced by Prairie main's matching line, so the
 merge never touches it (e.g. the SDK require line in Go `go.mod`). Use it instead of `ours` when

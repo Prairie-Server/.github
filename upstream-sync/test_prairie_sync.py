@@ -567,6 +567,55 @@ class SplitRenames(GitRepo):
         self.assertEqual(b"package x\nfunc NewBudget() {}\n", ps.git("show", f"{tree}:budget.go").stdout)
 
 
+class UpstreamImages(GitRepo):
+    def rules(self, **extra):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"content": [["silo", "prairie"], ["Silo", "Prairie"]], **extra}, f)
+        self.addCleanup(os.remove, f.name)
+        return ps.Rebrander(f.name)
+
+    def test_which_paths_are_images(self):
+        rb = self.rules()
+        for p in ("web/public/logo.svg", "a/ICON.PNG", "A.xcassets/PrairieMark.imageset/Contents.json",
+                  "app/res/drawable/prairie_mark.xml", "app/res/drawable-night/prairie_wordmark.xml",
+                  "app/res/mipmap-anydpi-v26/ic_launcher.xml", "app/res/drawable/ic_launcher_foreground.xml",
+                  "app/res/raw/startup_splash.json", "app/res/raw/startup_splash_tv.mp4"):
+            self.assertTrue(rb.image(p), p)
+        for p in ("web/src/Logo.tsx", "app/PrairieWordmark.kt", "app/res/drawable/ic_bookmark.xml",
+                  "app/res/values/colors.xml", "docs/images/README.md", "A.xcassets/Accent.colorset/Contents.json"):
+            self.assertFalse(rb.image(p), p)
+
+    def test_upstream_images_are_neither_changed_nor_added(self):
+        rb = self.rules(take_images=["fixtures/*"])
+        base = self.commit({"silo-mark.svg": "silo v1\n", "gone.png": "silo\n", "a.txt": "a\n"})
+        up = self.commit({"silo-mark.svg": "silo v2\n", "gone.png": "silo 2\n", "new.png": "silo\n",
+                          "fixtures/f.png": "plain\n", "a.txt": "b\n"})
+        ours = self.commit({"silo-mark.svg": None, "gone.png": None, "new.png": None, "fixtures/f.png": None,
+                            "prairie-mark.svg": "sunrise\n", "a.txt": "a\n"})
+        ot = ps.tree_map(ours)
+        res = ps.tree_map(ps.rebranded_commit(rb, ps.Cat(), up, "refs/t/up", "up", ours_tree=ot))
+        self.assertEqual({"prairie-mark.svg", "fixtures/f.png", "a.txt"}, set(res))
+        self.assertEqual(ot["prairie-mark.svg"], res["prairie-mark.svg"])
+        self.assertEqual({"new": ["new.png"], "changed": ["prairie-mark.svg"]}, ps.skipped_images(rb, base, up, ot))
+
+    def test_upstream_renaming_or_deleting_an_image_keeps_prairies(self):
+        rb = self.rules()
+        base = self.commit({"logo.svg": "silo\n", "old.png": "silo\n", "a.txt": "a\n"})
+        ps.git("branch", "up")
+        ours = self.commit({"logo.svg": "sunrise\n", "old.png": "sunrise 2\n"})
+        ps.git("checkout", "-q", "up")
+        up = self.commit({"logo.svg": None, "old.png": None, "logo-new.svg": "silo\n", "a.txt": "b\n"})
+        ot = ps.tree_map(ours)
+        bp = ps.rebranded_commit(rb, ps.Cat(), base, "refs/t/base", "base", ours_tree=ot)
+        upp = ps.rebranded_commit(rb, ps.Cat(), up, "refs/t/up", "up", parent=bp, ours_tree=ot)
+        out = ps.git("merge-tree", "--write-tree", f"--merge-base={bp}", ours, upp, check=False)
+        self.assertEqual(0, out.returncode, out.stdout)
+        res = ps.tree_map(out.stdout.decode().split()[0])
+        self.assertEqual({"logo.svg", "old.png", "a.txt"}, set(res))
+        self.assertEqual((ot["logo.svg"], ot["old.png"]), (res["logo.svg"], res["old.png"]))
+        self.assertNotEqual(ot["a.txt"], res["a.txt"])
+
+
 class RemovedTests(GitRepo):
     def test_test_dropped_from_a_package_that_keeps_code_is_reported(self):
         ours = self.commit({"pkg/a.go": "package pkg\n", "pkg/a_test.go": "package pkg\n",
