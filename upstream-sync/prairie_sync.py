@@ -51,6 +51,17 @@ def rev(ref):
     return git("rev-parse", "--verify", ref + "^{commit}").stdout.decode().strip()
 
 
+# Images, on every repo: upstream's are Silo's artwork, and the rebrand only renames the file, so
+# merging one puts Silo's logo behind a Prairie name. Covers image files, whole Xcode asset sets
+# (a Contents.json without its image is a broken reference), and brand art drawn as Android
+# vectors or shipped as a splash video/animation.
+IMAGE_RE = re.compile(
+    r"\.(?:png|jpe?g|webp|gif|avif|bmp|ico|icns|svg|psd)$"
+    r"|\.(?:imageset|appiconset|brandassets|imagestack|imagestacklayer)/"
+    r"|/res/(?:drawable|mipmap)[^/]*/(?:[^/]*_)?(?:mark|wordmark|logo|launcher|splash|project_icon)(?:_[^/]*)?\.xml$"
+    r"|(?:^|/)startup_splash[^/]*\.(?:json|lottie|mp4|webm)$", re.I)
+
+
 class Rebrander:
     def __init__(self, rules_path):
         with open(rules_path) as f:
@@ -75,6 +86,8 @@ class Rebrander:
         self.skip = r.get("skip_content", [])
         # Paths where the fork's version always wins; upstream edits are ignored.
         self.ours = r.get("ours", [])
+        # Images are always the fork's too (IMAGE_RE), except these globs.
+        self.take_images = r.get("take_images", [])
         # Path globs to drop from the rebranded upstream entirely (e.g. files
         # Prairie deleted on purpose and never wants back).
         self.drop = r.get("drop", [])
@@ -96,6 +109,13 @@ class Rebrander:
         self.keep_tests = r.get("keep_deleted_tests", ["*_test.go", "*.test.ts", "*.test.tsx", "*.spec.ts",
                                                       "*.spec.tsx", "*Test.kt", "*Tests.kt", "*Tests.swift",
                                                       "*Test.swift", "test_*.py", "*_test.py"])
+
+    def is_ours(self, p):
+        """Whether the fork's version of this (rebranded) path always wins."""
+        return any(fnmatch.fnmatch(p, g) for g in self.ours) or self.image(p)
+
+    def image(self, p):
+        return bool(IMAGE_RE.search(p)) and not any(fnmatch.fnmatch(p, g) for g in self.take_images)
 
     def pins(self, p):
         return [rx for g, rxs in self.pin_lines.items() if fnmatch.fnmatch(p, g) for rx in rxs]
@@ -217,7 +237,7 @@ def rebranded_commit(rb, cat, src, ref, msg, parent=None, ours_tree=None):
         if np in seen:
             print(f"warning: {seen[np]} and {path} both rebrand to {np}", file=sys.stderr)
         seen[np] = path
-        if ours_tree is not None and any(fnmatch.fnmatch(np, g) for g in rb.ours):
+        if ours_tree is not None and rb.is_ours(np):
             # Pin "ours" paths to the fork's content on both sides so they never change.
             if np in ours_tree:
                 entries.append((ours_tree[np][0], ours_tree[np][1], np))
@@ -595,6 +615,24 @@ def removed_tests(rb, ours, tree):
                   and os.path.dirname(p) in code_dirs)
 
 
+def skipped_images(rb, base, up, ours_tree):
+    """Upstream images added or changed since the merge base, none of which the merge took.
+    New ones matter most: merged code may refer to an image Prairie doesn't have."""
+    bt, ut = tree_map(base), tree_map(up)
+    out = {"new": [], "changed": []}
+    for path, entry in ut.items():
+        if bt.get(path) == entry or any(fnmatch.fnmatch(path, g) for g in rb.drop):
+            continue
+        np = rb.path(path)
+        if not rb.image(np) or any(fnmatch.fnmatch(np, g) for g in rb.ours):
+            continue
+        if np in ours_tree:
+            out["changed"].append(np)
+        elif path not in bt:   # in the base but not in ours: Prairie deleted it on purpose
+            out["new"].append(np)
+    return {k: sorted(v) for k, v in out.items()}
+
+
 def cmd_merge(a):
     rb = Rebrander(a.rules)
     rb.map_go_module(a.ours, a.upstream)
@@ -629,7 +667,8 @@ def cmd_merge(a):
            + "".join(f"\n{t}" for t in a.trailer))
     summary = {"autoresolved": auto, "base": base, "ours": ours, "upstream": up, "upstream_commits": int(n),
                "rebranded_base": bp, "rebranded_upstream": upp, "tree": tree, "conflicts": conflicts,
-               "followed_renames": moves, "tests_removed": removed_tests(rb, ours, tree)}
+               "followed_renames": moves, "tests_removed": removed_tests(rb, ours, tree),
+               "skipped_images": skipped_images(rb, base, up, ot)}
     if not conflicts:
         c = git("commit-tree", tree, "-p", ours, "-p", up, input=msg.encode()).stdout.decode().strip()
         git("update-ref", f"refs/heads/{a.branch}", c)
@@ -1049,6 +1088,7 @@ def cmd_audit(a):
     added = [x for x in git("diff", "-z", "--name-only", "--no-renames", "--diff-filter=A", ours, res).stdout.decode().split("\0") if x]
     report["coverage_gaps"] = coverage_gaps(cat, rb.coverage_gate, rt, added)
     report["env_bypasses"] = env_bypasses(cat, rb.env_alias, rt)
+    report["skipped_images"] = skipped_images(rb, base, up, ot)
     # 8. Prairie-only files built on types upstream just changed (review, not an error).
     report["prairie_files_on_changed_upstream"] = prairie_dependents(cat, tree_map(bp), ot, ut, skip)
     print(json.dumps(report, indent=2))
@@ -1117,6 +1157,8 @@ def cmd_render(a):
         w(f"| lines both sides kept that the resolution dropped | {'⚠️ ' if ev else ''}{len(ev)} |")
         w(f"| new files in a coverage-gated scope no gated test names | {'⚠️ ' if cg else ''}{len(cg)} |")
         w(f"| files reading the environment past the alias package | {'⚠️ ' if env else ''}{len(env)} |")
+        img = d.get("skipped_images", {})
+        w(f"| new upstream images not taken (review) | {len(img.get('new', []))} |")
         w(f"| Prairie-only files using types upstream changed (review) | {len(dep)} |\n")
         if mk:
             w("**Conflict markers**" + lst(mk))
@@ -1152,6 +1194,12 @@ def cmd_render(a):
             w("\n**Prairie-only files built on types upstream changed.** No conflict, but check they still hold:\n")
             for p_, ups in dep.items():
                 w(f"- `{p_}` → " + ", ".join(f"`{x}`" for x in ups[:3]))
+        if img.get("new"):
+            w("\n**New upstream images, not taken.** Upstream's artwork is Silo's. If merged code uses one of these, "
+              "add a Prairie image at that path:" + lst(img["new"][:50]))
+        if img.get("changed"):
+            w(f"\n<details><summary>Images upstream changed, kept at Prairie's version ({len(img['changed'])})</summary>\n"
+              + lst(img["changed"][:50]) + "\n</details>")
         if toks:
             w("\n**Silo tokens added by this sync.** Rebrand them, or add them to the rules' `protect_tokens` if intentional:\n")
             for t, ps in list(toks.items())[:100]:
