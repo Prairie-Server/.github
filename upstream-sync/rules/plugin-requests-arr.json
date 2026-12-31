@@ -10,6 +10,14 @@
       "github.com/prairie-server/prairie-plugin-requests-arr"
     ],
     [
+      "github\\.com/Silo-Community(?![\\w/-])",
+      "github.com/prairie-server"
+    ],
+    [
+      "Silo Community",
+      "Prairie"
+    ],
+    [
       "github\\.com/Silo-Server/silo-",
       "github.com/prairie-server/prairie-"
     ],
