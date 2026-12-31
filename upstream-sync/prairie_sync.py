@@ -260,6 +260,11 @@ def rebranded_commit(rb, cat, src, ref, msg, parent=None, ours_tree=None):
             entries.append((mode, None, np))
         else:
             entries.append((mode, blob(new), np))
+    # Keep the fork's images even when upstream has none at that path, or an image upstream
+    # renames or deletes would be a clean delete of Prairie's.
+    for np, (mode, oid) in (ours_tree or {}).items():
+        if np not in seen and rb.image(np):
+            entries.append((mode, oid, np))
     formatted = run_formatters(rb, pending)
     w(b"commit %s\nmark :1\ncommitter prairie-sync <sync@prairie.invalid> 0 +0000\n" % ref.encode())
     w(b"data %d\n%s\n" % (len(msg), msg.encode()))

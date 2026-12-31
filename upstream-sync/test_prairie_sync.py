@@ -598,6 +598,23 @@ class UpstreamImages(GitRepo):
         self.assertEqual(ot["prairie-mark.svg"], res["prairie-mark.svg"])
         self.assertEqual({"new": ["new.png"], "changed": ["prairie-mark.svg"]}, ps.skipped_images(rb, base, up, ot))
 
+    def test_upstream_renaming_or_deleting_an_image_keeps_prairies(self):
+        rb = self.rules()
+        base = self.commit({"logo.svg": "silo\n", "old.png": "silo\n", "a.txt": "a\n"})
+        ps.git("branch", "up")
+        ours = self.commit({"logo.svg": "sunrise\n", "old.png": "sunrise 2\n"})
+        ps.git("checkout", "-q", "up")
+        up = self.commit({"logo.svg": None, "old.png": None, "logo-new.svg": "silo\n", "a.txt": "b\n"})
+        ot = ps.tree_map(ours)
+        bp = ps.rebranded_commit(rb, ps.Cat(), base, "refs/t/base", "base", ours_tree=ot)
+        upp = ps.rebranded_commit(rb, ps.Cat(), up, "refs/t/up", "up", parent=bp, ours_tree=ot)
+        out = ps.git("merge-tree", "--write-tree", f"--merge-base={bp}", ours, upp, check=False)
+        self.assertEqual(0, out.returncode, out.stdout)
+        res = ps.tree_map(out.stdout.decode().split()[0])
+        self.assertEqual({"logo.svg", "old.png", "a.txt"}, set(res))
+        self.assertEqual((ot["logo.svg"], ot["old.png"]), (res["logo.svg"], res["old.png"]))
+        self.assertNotEqual(ot["a.txt"], res["a.txt"])
+
 
 class RemovedTests(GitRepo):
     def test_test_dropped_from_a_package_that_keeps_code_is_reported(self):
